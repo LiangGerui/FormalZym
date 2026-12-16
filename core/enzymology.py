@@ -21,11 +21,14 @@ Eliminates cross-generation V5/V6 data contract drift by serving as the zero-tor
 from __future__ import annotations
 
 import json
-import math
-import re
-from types import MappingProxyType
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
+import math
+
+import re
+
+from types import MappingProxyType
+
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 def _unique_json_object_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     obj: Dict[str, Any] = {}
@@ -35,10 +38,8 @@ def _unique_json_object_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
         obj[key] = value
     return obj
 
-
 def _reject_nonstandard_json_constant(constant: str) -> Any:
     raise ValueError(f"Non-standard JSON constant: {constant}")
-
 
 def strict_json_loads(raw: Union[str, bytes, bytearray, memoryview]) -> Any:
     """Strict UTF-8 JSON parser rejecting duplicate object keys and non-standard NaN/Infinity constants."""
@@ -53,7 +54,6 @@ def strict_json_loads(raw: Union[str, bytes, bytearray, memoryview]) -> Any:
         object_pairs_hook=_unique_json_object_pairs,
         parse_constant=_reject_nonstandard_json_constant,
     )
-
 
 _NUMERIC_MISSING_OR_NONFINITE_TOKENS: frozenset[str] = frozenset(
     {
@@ -75,10 +75,10 @@ _NUMERIC_MISSING_OR_NONFINITE_TOKENS: frozenset[str] = frozenset(
         "-infinity",
     }
 )
+
 _LEADING_UNIT_FLOAT_RE = re.compile(
     r"^[~<>=\s]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?!\.?\d)"
 )
-
 
 def _is_boolean_scalar(val: Any) -> bool:
     if isinstance(val, bool):
@@ -87,7 +87,6 @@ def _is_boolean_scalar(val: Any) -> bool:
     if dtype is not None and getattr(dtype, "kind", None) == "b":
         return True
     return type(val).__name__ == "bool_"
-
 
 def pick_first_present_field(row: Mapping[str, Any], keys: Sequence[str]) -> Tuple[bool, Any]:
     """Return `(True, value)` for the first key in `keys` present in `row` with a non-None,
@@ -103,7 +102,6 @@ def pick_first_present_field(row: Mapping[str, Any], keys: Sequence[str]) -> Tup
             continue
         return True, val
     return False, None
-
 
 def parse_finite_float(val: Any, *, allow_unit_suffix: bool = False) -> Optional[float]:
     """Single authoritative finite float parser strictly rejecting `bool`, `NaN`, and `±Inf`.
@@ -156,32 +154,6 @@ def parse_finite_float(val: Any, *, allow_unit_suffix: bool = False) -> Optional
     if not math.isfinite(f):
         return None
     return 0.0 if f == 0.0 else f
-
-
-
-STANDARD_AA = "ACDEFGHIKLMNPQRSTVWY"
-STANDARD_AA_SET = frozenset(STANDARD_AA)
-AA_SET = STANDARD_AA_SET
-EXTENDED_AA_SET = STANDARD_AA_SET | frozenset("BXZJUO")
-AA_SPECIAL_TOKENS: List[str] = [f"<aa_{ch}>" for ch in STANDARD_AA]
-STRUCTURAL_SPECIAL_TOKENS: List[str] = [
-    "<seq>", "</seq>",
-    "<mut>", "</mut>",
-    "<site>", "</site>",
-    "<ec>", "</ec>",
-]
-ALL_BIO_SPECIAL_TOKENS: List[str] = STRUCTURAL_SPECIAL_TOKENS + AA_SPECIAL_TOKENS
-
-FOLDSEEK_3DI_ALPHABET = "acdefghiklmnpqrstvwy"
-SAPROT_3DI_ALLOWED_SET = frozenset(FOLDSEEK_3DI_ALPHABET + "#")
-CHAIN_OF_STRUCTURE_TOKENS: List[str] = ["<struct_3di>", "</struct_3di>"]
-
-AA_3TO1: Dict[str, str] = {
-    "ALA": "A", "CYS": "C", "ASP": "D", "GLU": "E", "PHE": "F",
-    "GLY": "G", "HIS": "H", "ILE": "I", "LYS": "K", "LEU": "L",
-    "MET": "M", "ASN": "N", "PRO": "P", "GLN": "Q", "ARG": "R",
-    "SER": "S", "THR": "T", "VAL": "V", "TRP": "W", "TYR": "Y",
-}
 
 FAMILY_PRIORITY_ORDER: Tuple[str, ...] = (
     "dna_polymerases_rt",
@@ -370,9 +342,11 @@ VALID_DNA_ENZYME_EC_PREFIXES: Tuple[str, ...] = tuple(
 )
 
 VALID_DNA_ENZYME_WILDCARD_ECS: Tuple[str, ...] = ("3.1.-.-", "3.5.4.-", "3.6.4.-")
+
 ALLOWED_COUPLED_NUCLEIC_EC_PREFIXES: Tuple[str, ...] = (
     "3.1.26.4", "3.1.3.34", "3.1.4.1", "4.6.1.22", "3.6.1.15", "2.7.7.6",
 )
+
 ALLOWED_PARENT_WILDCARD_ECS: Tuple[str, ...] = (
     "2.1.1.-", "2.7.7.-", "3.1.21.-", "3.1.22.-", "3.5.4.-", "3.6.4.-", "4.2.99.-", "5.6.2.-", "6.5.1.-",
 )
@@ -418,17 +392,21 @@ CANONICAL_4SEG_EC_RE = re.compile(
     r"|\.-\.-\.-"
     r")$"
 )
+
 _EC_PREFIX_STRIP_RE = re.compile(r"^(?:EC\s*[:：=#-]?\s*)", flags=re.IGNORECASE)
+
 _EC_XML_TAG_RE = re.compile(r"<ec>(.*?)</ec>", flags=re.IGNORECASE | re.DOTALL)
+
 _EXPLICIT_MSG_EC_RE = re.compile(
     r"(?<![A-Za-z0-9_])EC\s*[:：=#-]?\s*([0-9]+(?:\.(?:n?\d+|\*|\?|-)){1,5}\.?)(?!\.[0-9A-Za-z_*?-]|[A-Za-z0-9_*?])",
     flags=re.IGNORECASE,
 )
+
 _BARE_MSG_EC_RE = re.compile(
     r"(?<![A-Za-z0-9_.])([1-7]\.(?:\d+|-|\*|\?)(?:\.(?:n?\d+|-|\*|\?)){2,4})(?!\.[0-9A-Za-z_*?-]|[A-Za-z0-9_*?])"
 )
-_EC_PLACEHOLDERS = frozenset({"", "n/a", "na", "none", "unknown", "unassigned", "unassigned ec"})
 
+_EC_PLACEHOLDERS = frozenset({"", "n/a", "na", "none", "unknown", "unassigned", "unassigned ec"})
 
 def ec_matches_prefix(ec_val: str, prefix: str) -> bool:
     """Exact segment-boundary EC prefix match (`e == p or e.startswith(p + '.')`)."""
@@ -438,7 +416,6 @@ def ec_matches_prefix(ec_val: str, prefix: str) -> bool:
         return False
     return e == p or e.startswith(p + ".")
 
-
 def is_canonical_4seg_ec(ec: Any) -> bool:
     """Return True iff `ec` is a canonical 4-segment IUBMB EC string in classes 1..7."""
     if not isinstance(ec, str):
@@ -447,7 +424,6 @@ def is_canonical_4seg_ec(ec: Any) -> bool:
     if not s or "*" in s or "?" in s or s.startswith(".") or s.endswith("."):
         return False
     return bool(CANONICAL_4SEG_EC_RE.fullmatch(s))
-
 
 def is_excluded_non_dna_ec(ec: Any, *, include_heterologous: bool = False) -> bool:
     """Return True if `ec` matches any prefix in `EXCLUDED_NON_DNA_EC_PREFIXES`
@@ -464,13 +440,11 @@ def is_excluded_non_dna_ec(ec: Any, *, include_heterologous: bool = False) -> bo
         return True
     return False
 
-
 def _matches_positive_dna_ec(ec_tok: str) -> bool:
     return (
         any(ec_matches_prefix(ec_tok, p) for p in VALID_DNA_ENZYME_EC_PREFIXES)
         or ec_tok in VALID_DNA_ENZYME_WILDCARD_ECS
     )
-
 
 def is_paired_dna_glycosylase_322_wildcard(ec_token: str, peer_ecs: Sequence[str]) -> bool:
     """Return True ONLY when `ec_token.strip() == '3.2.2.-'`, `len(peer_ecs) >= 2`,
@@ -510,7 +484,6 @@ def is_paired_dna_glycosylase_322_wildcard(ec_token: str, peer_ecs: Sequence[str
             return False
     return has_approved_partner
 
-
 def is_valid_or_coupled_dna_ec(
     ec_tok: str,
     peer_ecs: Optional[Sequence[str]] = None,
@@ -533,7 +506,6 @@ def is_valid_or_coupled_dna_ec(
             return True
     return False
 
-
 def _split_dirty_ec_candidates(raw_item: str) -> List[str]:
     out: List[str] = []
     for chunk in re.split(r"[;,|]+", raw_item):
@@ -545,7 +517,6 @@ def _split_dirty_ec_candidates(raw_item: str) -> List[str]:
             if tok and tok.lower() not in _EC_PLACEHOLDERS:
                 out.append(tok)
     return out
-
 
 def extract_all_ecs_from_row(row: Mapping[str, Any]) -> List[str]:
     """Extract normalized 4-segment/candidate EC tokens from `ec_numbers`, `ec_number`, and `messages`."""
@@ -585,7 +556,6 @@ def extract_all_ecs_from_row(row: Mapping[str, Any]) -> List[str]:
             _push(m_bare.group(1))
     return found
 
-
 def _classify_excluded_ec_reason(ec_tok: str) -> Optional[str]:
     if ec_matches_prefix(ec_tok, "3.2.2.22"):
         return "rrna_n_glycosylase_ec_3_2_2_22"
@@ -599,7 +569,6 @@ def _classify_excluded_ec_reason(ec_tok: str) -> Optional[str]:
         if ec_matches_prefix(ec_tok, excl):
             return f"excluded_non_dna_ec_{excl}"
     return None
-
 
 def audit_dna_enzyme_row_ecs(row: Mapping[str, Any]) -> Optional[str]:
     """Fail-closed 4-segment EC & non-DNA contaminant gate across `ec_numbers`, `ec_number`, and `messages`."""
@@ -668,363 +637,3 @@ def audit_dna_enzyme_row_ecs(row: Mapping[str, Any]) -> Optional[str]:
                 else "dual_ec_heterologous_contaminant"
             )
     return None
-
-
-_AA_TAG_RE = re.compile(r"<aa_([ACDEFGHIKLMNPQRSTVWY])>")
-_SEQ_TAG_RE = re.compile(r"</?seq>", flags=re.IGNORECASE)
-_MUT_TOKEN_RE = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTVWY])$")
-
-
-def is_valid_protein_sequence(
-    seq: Any,
-    min_len: int = 30,
-    max_len: int = 10000,
-    *,
-    strict_20aa: bool = True,
-    normalize_case_whitespace: bool = True,
-    max_ambiguous_fraction: float = 0.02,
-) -> bool:
-    if not isinstance(seq, str) or not seq:
-        return False
-    s = re.sub(r"\s+", "", seq).upper() if normalize_case_whitespace else seq
-    n = len(s)
-    if not (min_len <= n <= max_len):
-        return False
-    if strict_20aa:
-        return set(s).issubset(AA_SET)
-    if not set(s).issubset(EXTENDED_AA_SET):
-        return False
-    ambig = sum(1 for ch in s if ch not in AA_SET)
-    return (ambig / n) <= max_ambiguous_fraction
-
-
-def is_valid_3di_sequence(
-    seq_3di: Any,
-    expected_len: Optional[int] = None,
-    *,
-    allow_mask: bool = True,
-) -> bool:
-    """Validate raw `.strip()` Foldseek 3Di string directly without laundering invalid chars into `'#'`."""
-    if not isinstance(seq_3di, str):
-        return False
-    s = seq_3di.strip().lower()
-    if not s:
-        return False
-    if expected_len is not None and len(s) != expected_len:
-        return False
-    allowed = SAPROT_3DI_ALLOWED_SET if allow_mask else frozenset(FOLDSEEK_3DI_ALPHABET)
-    return all(ch in allowed for ch in s) and any(ch != "#" for ch in s)
-
-
-def encode_aa_sequence(seq: str, use_aa_tokens: bool = True, *, wrap_seq_tags: bool = True) -> str:
-    clean = seq.strip().upper()
-    if not all(ch in AA_SET for ch in clean):
-        bad = sorted({ch for ch in clean if ch not in AA_SET})
-        raise ValueError(f"Non-standard amino acid characters found: {bad}")
-    body = "".join(f"<aa_{ch}>" for ch in clean) if use_aa_tokens else clean
-    return f"<seq>{body}</seq>" if wrap_seq_tags else body
-
-
-def decode_aa_sequence(encoded: str, *, strict: bool = True) -> str:
-    text = (encoded or "").strip()
-    m = re.search(r"<seq>(.*?)</seq>", text, flags=re.DOTALL)
-    inner = _SEQ_TAG_RE.sub("", m.group(1) if m else text).strip()
-    if "<aa_" in inner:
-        letters = _AA_TAG_RE.findall(inner)
-        if strict:
-            remainder = _AA_TAG_RE.sub("", inner).strip()
-            if remainder:
-                raise ValueError(f"Unexpected non-tag characters inside <aa_X> sequence: {remainder!r}")
-        return "".join(letters)
-    if not strict:
-        return re.sub(r"[^ACDEFGHIKLMNPQRSTVWY]", "", inner.upper())
-    cleaned = re.sub(r"\s+", "", inner).upper()
-    if not all(ch in AA_SET for ch in cleaned):
-        bad = sorted({ch for ch in cleaned if ch not in AA_SET})
-        raise ValueError(f"Non-canonical characters in decoded protein sequence: {bad}")
-    return cleaned
-
-
-def encode_saprot_combined_sequence(aa_seq: str, struct_3di: str) -> str:
-    aa = (aa_seq or "").strip().upper()
-    s3 = (struct_3di or "").strip().lower()
-    if len(aa) != len(s3):
-        raise ValueError(f"SaProt length mismatch: len(aa)={len(aa)} vs len(3di)={len(s3)}")
-    if not all(ch in AA_SET for ch in aa):
-        bad_aa = sorted({ch for ch in aa if ch not in AA_SET})
-        raise ValueError(f"Non-standard amino acids in encode_saprot_combined_sequence: {bad_aa}")
-    if not all(ch in SAPROT_3DI_ALLOWED_SET for ch in s3):
-        bad_3di = sorted({ch for ch in s3 if ch not in SAPROT_3DI_ALLOWED_SET})
-        raise ValueError(f"Invalid 3Di characters in encode_saprot_combined_sequence: {bad_3di}")
-    return "".join(f"{a}{b}" for a, b in zip(aa, s3))
-
-
-def decode_saprot_combined_sequence(saprot_seq: str) -> Tuple[str, str]:
-    s = re.sub(r"\s+", "", (saprot_seq or "").strip())
-    if len(s) % 2 != 0:
-        raise ValueError(f"SaProt combined sequence must have even length, got {len(s)}")
-    aa_chars: List[str] = []
-    s3_chars: List[str] = []
-    for i in range(0, len(s), 2):
-        raw_a, raw_b = s[i], s[i + 1]
-        if raw_a not in AA_SET or raw_b not in SAPROT_3DI_ALLOWED_SET:
-            raise ValueError(
-                f"Invalid SaProt token pair {s[i:i+2]!r} at index {i}: "
-                "expected uppercase canonical AA at even index and lowercase Foldseek 3Di or '#' at odd index"
-            )
-        aa_chars.append(raw_a)
-        s3_chars.append(raw_b)
-    return "".join(aa_chars), "".join(s3_chars)
-
-
-def apply_residual_mutations(wt_seq: str, mut_spec: Sequence[str] | str) -> str:
-    wt = decode_aa_sequence(wt_seq) if ("<seq>" in wt_seq or "<aa_" in wt_seq) else wt_seq.strip().upper()
-    if isinstance(mut_spec, str):
-        inner = re.sub(r"</?mut>", "", mut_spec).strip()
-        if not inner or inner.upper() in {"WT", "NONE"}:
-            return wt
-        tokens = [t.strip() for t in re.split(r"[,;\s/]+", inner) if t.strip()]
-    else:
-        tokens = [str(t).strip() for t in mut_spec if str(t).strip()]
-    chars = list(wt)
-    seen_pos: set[int] = set()
-    for tok in tokens:
-        m = _MUT_TOKEN_RE.match(tok.upper())
-        if not m:
-            raise ValueError(f"Malformed mutation code: {tok!r}")
-        wt_aa, pos_s, mut_aa = m.group(1), m.group(2), m.group(3)
-        pos = int(pos_s)
-        if not (1 <= pos <= len(chars)):
-            raise ValueError(f"Mutation {tok} out of 1-based bounds [1, {len(chars)}]")
-        if pos in seen_pos:
-            raise ValueError(f"Conflicting duplicate mutation position {pos} in {tokens}")
-        if chars[pos - 1] != wt_aa:
-            raise ValueError(f"WT mismatch for {tok}: seq[{pos}]={chars[pos - 1]!r} != {wt_aa!r}")
-        seen_pos.add(pos)
-        chars[pos - 1] = mut_aa
-    return "".join(chars)
-
-
-def compute_residual_diff(wt_seq: str, mut_seq: str) -> List[str]:
-    if len(wt_seq) != len(mut_seq):
-        raise ValueError(f"Equal-length sequences required for positional residual diff: {len(wt_seq)} vs {len(mut_seq)}")
-    diffs: List[str] = []
-    for idx, (a, b) in enumerate(zip(wt_seq.upper(), mut_seq.upper()), 1):
-        if a != b:
-            diffs.append(f"{a}{idx}{b}")
-    return diffs
-
-
-def compute_mature_chain_bounds(
-    sequence: str,
-    features: Optional[Sequence[Mapping[str, Any]]] = None,
-    *,
-    signal_peptide_end: Optional[int] = None,
-    propeptide_ranges: Optional[Sequence[Tuple[int, int]]] = None,
-    chain_ranges: Optional[Sequence[Tuple[int, int]]] = None,
-    min_mature_len: int = 50,
-) -> Tuple[int, int]:
-    """
-    Compute 1-based inclusive `(mature_start, mature_end)` boundaries from either
-    UniProt JSON `features` or columnar Parquet `signal_peptide_end` / `propeptide` / `chain`
-    annotations. Never truncates catalytic domains below `min_mature_len`.
-    """
-    seq_len = len(sequence)
-    if seq_len == 0:
-        return 1, 0
-
-    sig_end = (
-        int(signal_peptide_end)
-        if (
-            signal_peptide_end is not None
-            and not isinstance(signal_peptide_end, bool)
-            and 0 < int(signal_peptide_end) < seq_len
-        )
-        else 0
-    )
-    n_propep_end = 0
-    c_propep_start: Optional[int] = None
-    chains: List[Tuple[int, int]] = []
-
-    if features:
-        for ft in features:
-            ftype = str(ft.get("type") or "")
-            loc = ft.get("location") or {}
-            st = (loc.get("start") or {}).get("value") if isinstance(loc, Mapping) else ft.get("start")
-            en = (loc.get("end") or {}).get("value") if isinstance(loc, Mapping) else ft.get("end")
-            if st is None or en is None or isinstance(st, bool) or isinstance(en, bool):
-                continue
-            st_i, en_i = int(st), int(en)
-            if not (1 <= st_i <= en_i <= seq_len):
-                continue
-            if ftype in ("Signal", "Signal peptide", "Transit peptide") and st_i == 1 and en_i < seq_len:
-                sig_end = max(sig_end, en_i)
-            elif ftype == "Propeptide":
-                if st_i == 1 or (sig_end > 0 and st_i <= sig_end + 1):
-                    n_propep_end = max(n_propep_end, en_i)
-                elif en_i == seq_len and st_i > seq_len // 2:
-                    c_propep_start = st_i if c_propep_start is None else min(c_propep_start, st_i)
-            elif ftype == "Chain":
-                chains.append((st_i, en_i))
-
-    if propeptide_ranges:
-        for st_i, en_i in propeptide_ranges:
-            if not (1 <= st_i <= en_i <= seq_len):
-                continue
-            if st_i == 1 or (sig_end > 0 and st_i <= sig_end + 1):
-                n_propep_end = max(n_propep_end, en_i)
-            elif en_i == seq_len and st_i > seq_len // 2:
-                c_propep_start = st_i if c_propep_start is None else min(c_propep_start, st_i)
-
-    if chain_ranges:
-        for st_i, en_i in chain_ranges:
-            if 1 <= st_i <= en_i <= seq_len:
-                chains.append((int(st_i), int(en_i)))
-
-    if sig_end > 0 and features:
-        for ft in features:
-            if str(ft.get("type") or "") == "Propeptide":
-                loc = ft.get("location") or {}
-                st = (loc.get("start") or {}).get("value") if isinstance(loc, Mapping) else ft.get("start")
-                en = (loc.get("end") or {}).get("value") if isinstance(loc, Mapping) else ft.get("end")
-                if st is not None and en is not None and not isinstance(st, bool) and not isinstance(en, bool):
-                    st_i, en_i = int(st), int(en)
-                    if 1 <= st_i <= sig_end + 1 and en_i < seq_len:
-                        n_propep_end = max(n_propep_end, en_i)
-
-    prefix_cut = max(sig_end, n_propep_end)
-    if prefix_cut == 0 and c_propep_start is None:
-        return 1, seq_len
-
-    mature_start = prefix_cut + 1 if prefix_cut > 0 else 1
-    mature_end = (c_propep_start - 1) if c_propep_start is not None else seq_len
-
-    matching_chains = [
-        (st, en) for (st, en) in chains
-        if st >= mature_start and en <= seq_len and (en - st + 1) >= min_mature_len
-    ]
-    if matching_chains:
-        matching_chains.sort(key=lambda x: (x[0] - mature_start, -(x[1] - x[0])))
-        mature_start, mature_end = matching_chains[0]
-
-    if mature_end - mature_start + 1 < min_mature_len:
-        return 1, seq_len
-    return mature_start, mature_end
-
-
-def apply_mature_chain_cleavage_and_shift(
-    sequence: str,
-    *,
-    struct_3di: Optional[str] = None,
-    features: Optional[Sequence[Mapping[str, Any]]] = None,
-    signal_peptide_end: Optional[int] = None,
-    propeptide_ranges: Optional[Sequence[Tuple[int, int]]] = None,
-    chain_ranges: Optional[Sequence[Tuple[int, int]]] = None,
-    active_sites: Optional[Sequence[Mapping[str, Any]]] = None,
-    binding_sites: Optional[Sequence[Mapping[str, Any]]] = None,
-    min_mature_len: int = 50,
-) -> Dict[str, Any]:
-    """
-    Trim precursor sequence (and synchronized `struct_3di` when present) to mature chain
-    `[mature_start..mature_end]` and shift 1-based residue annotations by `offset = mature_start - 1`,
-    verifying residue identity `mature_seq[new_pos - 1] == aa` when `aa` is annotated.
-    """
-    st, en = compute_mature_chain_bounds(
-        sequence,
-        features=features,
-        signal_peptide_end=signal_peptide_end,
-        propeptide_ranges=propeptide_ranges,
-        chain_ranges=chain_ranges,
-        min_mature_len=min_mature_len,
-    )
-    mature_seq = sequence[st - 1 : en]
-    mature_3di = (
-        struct_3di[st - 1 : en]
-        if (isinstance(struct_3di, str) and len(struct_3di) == len(sequence))
-        else struct_3di
-    )
-    offset = st - 1
-
-    def _shift_sites(items: Optional[Sequence[Mapping[str, Any]]]) -> List[Dict[str, Any]]:
-        if not items:
-            return []
-        shifted: List[Dict[str, Any]] = []
-        for item in items:
-            pos = item.get("pos") if item.get("pos") is not None else item.get("position")
-            start_p = item.get("start")
-            end_p = item.get("end")
-            entry = dict(item)
-            if pos is not None:
-                new_p = int(pos) - offset
-                if not (1 <= new_p <= len(mature_seq)):
-                    continue
-                aa = str(entry.get("aa") or "").strip().upper()
-                if len(aa) == 1 and mature_seq[new_p - 1] != aa:
-                    continue
-                entry["pos"] = new_p
-                if "position" in entry:
-                    entry["position"] = new_p
-                shifted.append(entry)
-            elif start_p is not None and end_p is not None:
-                ns, ne = int(start_p) - offset, int(end_p) - offset
-                if 1 <= ns <= ne <= len(mature_seq):
-                    entry["start"] = ns
-                    entry["end"] = ne
-                    shifted.append(entry)
-        return shifted
-
-    return {
-        "mature_sequence": mature_seq,
-        "mature_struct_3di": mature_3di,
-        "mature_start": st,
-        "mature_end": en,
-        "coordinate_offset": offset,
-        "was_trimmed": (st > 1 or en < len(sequence)),
-        "active_sites": _shift_sites(active_sites),
-        "binding_sites": _shift_sites(binding_sites),
-    }
-
-
-def parse_pdb_chains_with_plddt(pdb_text: str) -> List[Dict[str, Any]]:
-    """
-    Parse CA chains and per-residue pLDDT from PDB ATOM lines, automatically normalizing
-    `[0.0, 1.0]` fractional B-factors (e.g., ESMFold / ESMAtlas) to `[0.0, 100.0]` pLDDT scale.
-    """
-    by_chain: Dict[str, List[Tuple[str, str, float]]] = {}
-    seen_res: set[Tuple[str, str]] = set()
-    for line in pdb_text.splitlines():
-        if not line.startswith("ATOM  "):
-            continue
-        atom_name = line[12:16].strip()
-        if atom_name != "CA":
-            continue
-        res3 = line[17:20].strip().upper()
-        aa1 = AA_3TO1.get(res3)
-        if not aa1:
-            continue
-        chain_id = (line[21:22].strip() or "A")
-        res_uid = f"{line[22:27].strip()}"
-        if (chain_id, res_uid) in seen_res:
-            continue
-        seen_res.add((chain_id, res_uid))
-        bfac_str = line[60:66].strip()
-        parsed_bfac = parse_finite_float(bfac_str)
-        bfac = 0.0 if parsed_bfac is None else parsed_bfac
-        by_chain.setdefault(chain_id, []).append((res_uid, aa1, bfac))
-
-    chains: List[Dict[str, Any]] = []
-    for cid, residues in by_chain.items():
-        if not residues:
-            continue
-        seq = "".join(r[1] for r in residues)
-        raw_vals = [r[2] for r in residues]
-        max_v = max(raw_vals)
-        scale = 100.0 if (0.0 < max_v <= 1.25) else 1.0
-        plddts = [min(100.0, max(0.0, v * scale)) for v in raw_vals]
-        chains.append({
-            "chain_id": cid,
-            "sequence": seq,
-            "plddt_per_residue": plddts,
-            "mean_plddt": sum(plddts) / len(plddts),
-        })
-    return chains

@@ -1,6 +1,7 @@
 """
-FormalZym.verification - Formal Compositional Enzymology, Zero-sorryAx Lean 4.12.0 + Z3 5.5.0
-Proof Kernel, & Multi-Physics Verification Layer (FormalZym v1.0.0).
+FormalZym.verification - Pure Formal Compositional Theory, Zero-sorryAx Lean 4.12.0 + Z3 5.5.0
+Proof Kernel, Bounded-Domain Monoidal Category, Split-Conformal Steady-State Inequalities,
+and SE(3) + Marko-Siggia WLC Geometric Envelope Verifiers.
 
 Uses PEP 562 lazy submodule attribute resolution so `python3 -W error::RuntimeWarning -m
 FormalZym.verification.<module>` executes cleanly with zero eager-import `RuntimeWarning`.
@@ -8,13 +9,6 @@ FormalZym.verification.<module>` executes cleanly with zero eager-import `Runtim
 
 from typing import Any
 
-_BIO_FAULT_EXPORTS = {
-    "BIO_FAULT_TYPES",
-    "default_multiphysics_fault_verifier",
-    "detect_pdb_interresidue_clashes",
-    "evaluate_verifier_on_bio_fault_suite",
-    "generate_bio_fault_suite",
-}
 _LEAN_KERNEL_EXPORTS = {
     "ALLOWED_LEAN_AXIOMS",
     "CORE_FORMAL_BIO_THEOREMS",
@@ -64,7 +58,6 @@ _CONNECTION_EXPORTS = {
     "WLC_CONTOUR_PER_AA_A",
     "WLC_MAX_EXTENSION_RATIO",
     "WLC_PERSISTENCE_LENGTH_A",
-    "apply_categorical_domain_operator",
     "evaluate_se3_bdna_helical_pullback",
     "marko_siggia_wlc_force_kcal_mol_per_a",
     "marko_siggia_wlc_free_energy_kcal_mol",
@@ -73,36 +66,19 @@ _CONNECTION_EXPORTS = {
     "screen_domain_pair",
     "screen_domain_pair_universal_fiber",
 }
-_CERTIFICATE_EXPORTS = {
-    "ALLOWED_DNA_ENZYME_FAMILIES",
-    "ALLOWED_PRODUCTION_ORACLES",
-    "HEURISTIC_FALLBACK_AXIOMS",
-    "PhysicsVerificationCertificate",
-    "audit_design_task_scope",
-    "infer_formal_dna_chemistry_contract",
-    "issue_physics_certificate",
-}
-_SUPERVISOR_EXPORTS = {
-    "IMMUTABLE_GATE0_THRESHOLDS",
+_CONFORMAL_EXPORTS = {
     "ConditionAwareConformalKinetics",
-    "attribute_failure_and_route_revisit",
 }
 
 __all__ = sorted(
-    _BIO_FAULT_EXPORTS
-    | _LEAN_KERNEL_EXPORTS
+    _LEAN_KERNEL_EXPORTS
     | _CATEGORICAL_EXPORTS
     | _CONNECTION_EXPORTS
-    | _CERTIFICATE_EXPORTS
-    | _SUPERVISOR_EXPORTS
+    | _CONFORMAL_EXPORTS
 )
 
 
 def __getattr__(name: str) -> Any:
-    if name in _BIO_FAULT_EXPORTS:
-        from FormalZym.verification import bio_fault_benchmark as _m
-
-        return getattr(_m, name)
     if name in _LEAN_KERNEL_EXPORTS:
         from FormalZym.verification import lean_bio_kernel as _m
 
@@ -115,12 +91,8 @@ def __getattr__(name: str) -> Any:
         from FormalZym.verification import connection_screen_z3 as _m
 
         return getattr(_m, name)
-    if name in _CERTIFICATE_EXPORTS:
-        from FormalZym.verification import physics_certificate as _m
-
-        return getattr(_m, name)
-    if name in _SUPERVISOR_EXPORTS:
-        from FormalZym.verification import supervisor_revisit as _m
+    if name in _CONFORMAL_EXPORTS:
+        from FormalZym.verification import conformal_kinetics as _m
 
         return getattr(_m, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

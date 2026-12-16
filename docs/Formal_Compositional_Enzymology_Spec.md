@@ -2,7 +2,6 @@
 
 > **科研完整性与执行状态边界声明**：本规范定义 `FormalZym` 的形式化组合酶学（Formal Compositional Enzymology）数学模型、定理证明义务与软件工程契约。一切执行状态报告严格服从 [`SCIENTIFIC_INTEGRITY.md`](../SCIENTIFIC_INTEGRITY.md) 的七态分类体系（`not_executed`、`simulated`、`execution_failed`、`exited_output_unparsed`、`computation_completed`、`software_integrity_passed`、`independently_scientifically_validated`）：
 > 1. `lean_kernel_verified: True` **仅且唯仅**在真实 `lean`（`Lean 4.12.0`）内核进程编译目标定理返回退出码 `0`，且解析 `#print axioms` 输出确认全部传递依赖公理满足 $\mathrm{Axioms}(\mathcal{T}) \subseteq \{\texttt{propext}, \texttt{Classical.choice}, \texttt{Quot.sound}\}$（零 `sorryAx`、零自定义未证 `axiom`）时签发；当运行环境未安装 `lean` 二进制时，必须如实输出 `lean_kernel_verified: False`（对应 `execution_status: "not_executed"`），严禁以 Python `Z3` 或 `fractions.Fraction` 核验结果冒充 Lean 内核证明。
-> 2. 合成故障注入基准（`bio_fault_benchmark.py`）恒保持 `execution_status: "simulated"` 与 `eligible_as_formal_evidence: False`；所有纯软件计算与形式化定理核验输出恒保持 `independently_scientifically_validated: False`。
 > 3. 水解型 AP 核酸内切酶 `APE1`（`EC 3.1.25.1`）与 `Endo IV`（`EC 3.1.21.2`）统一归属 Family 1 `nucleases_dnase`；单功能 DNA 糖基化酶（如 `UDG` `EC 3.2.2.27`）与双功能 DNA 糖基化酶/AP 裂合酶（`EC 4.2.99.18`，如 `NEIL1`--`3`、`Fpg`、`Endo III`、`Endo VIII`）归属 Family 7 `dna_repair_glycosylases`。
 
 ## 2. 支柱一：DNA $5'/3'$ 末端化学与链拓扑资源代数
@@ -50,7 +49,6 @@ $$\mathcal{S}_{\mathrm{DNA}} = (\tau,\; e_{5'},\; e_{3'},\; \ell_{\mathrm{lesion
    - **未清理 `drp_5p` 跳步**（定理 `illegal_ber_skip_polb_not_composable`：`¬ composable [UDG, APE1, DNA_Ligase]`）：`APE1` 输出 `(gapped_dsDNA, drp_5p, oh_3p, none)`，因 `topology`（`gapped_dsDNA != nicked_dsDNA`）与 $5'$ 端化学基团（`drp_5p != po4_5p`）均不满足 `DNA_Ligase.input`，在 `Lean 4.12.0`（`FormalBio.lean`）与 Python `verify_dna_end_chemistry_cascade` 中被构造性判定为不可复合。
    - **未清理 `pua_3p` 跳步与 dRP 裂合酶错配**（定理 `illegal_ber_skip_ape1_3p_cleaning_not_composable`：`¬ composable [NEIL1_Bifunctional_Lyase, PolB_CleanGapFill]`，以及 `illegal_ber_neil1_into_drp_polb_not_composable`：`¬ composable [NEIL1_Bifunctional_Lyase, PolB_dRP_Lyase_Pol]`）：`NEIL1_Bifunctional_Lyase` 输出 `(gapped_dsDNA, po4_5p, pua_3p, none)`，因 $3'$ 端阻塞性 `pua_3p != oh_3p`（且对 `PolB_dRP_Lyase_Pol` 同时存在 `po4_5p != drp_5p`），跳过 `APE1_3p_Phosphodiesterase` 清理直接复合聚合酶或连接酶被内核形式化拒绝。
 
-4. **软件证书锚定**：`verification/physics_certificate.py` 中的 `PhysicsVerificationCertificate.formal_biology_contract` 结构化记录通路末端化学核验结论、`lean_kernel_verified` 状态与公理集合审计摘要。
 
 ---
 

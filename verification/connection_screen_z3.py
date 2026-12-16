@@ -67,7 +67,6 @@ class DomainPortSpec:
     family_id: str
     ec_number: str
     role: str = "catalytic"  # "catalytic" | "dna_binding" | "processivity_clamp" | "helicase_motor"
-    sequence: str = ""
     n_term_xyz: Tuple[float, float, float] = (11.0, 0.0, 0.0)
     c_term_xyz: Tuple[float, float, float] = (18.0, 0.0, 0.0)
     dna_footprint_bp: int = 8
@@ -1096,84 +1095,8 @@ def screen_domain_bank(
     }
 
 
-def _synthesize_flexible_linker(length_aa: int) -> str:
-    motif = "GGSGS"
-    reps = (max(1, int(length_aa)) + len(motif) - 1) // len(motif)
-    return (motif * reps)[: max(1, int(length_aa))]
 
 
-def apply_categorical_domain_operator(
-    operator: str,
-    primary_domain: DomainPortSpec,
-    partner_domain: DomainPortSpec,
-    *,
-    replaced_domain: Optional[DomainPortSpec] = None,
-    assay_window: Optional[Mapping[str, Tuple[float, float]]] = None,
-) -> Dict[str, Any]:
-    """
-    FormalGen-style categorical domain composition operators for multi-domain DNA enzymes:
-      - `"addition"`: Append an accessory DNA-binding / processivity clamp domain (`partner_domain`)
-        to `primary_domain` via an interval-screened flexible Gly/Ser linker.
-      - `"substitution"`: Replace `replaced_domain` with an interface-compatible homologous
-        `partner_domain` attached to `primary_domain`, verifying port preservation.
-      - `"crossover"`: Recombine N-terminal `primary_domain` and C-terminal `partner_domain`
-        across distinct wild-type architectures when 1D interval screening succeeds.
-    """
-    op = operator.strip().lower()
-    if op not in ("addition", "substitution", "crossover"):
-        raise ValueError(
-            f"Unsupported categorical operator {operator!r}; expected 'addition', 'substitution', or 'crossover'."
-        )
-
-    if op == "substitution" and replaced_domain is not None:
-        if replaced_domain.role != partner_domain.role and partner_domain.role != "any":
-            return {
-                "ok": False,
-                "operator": op,
-                "reason": f"substitution_role_mismatch:{replaced_domain.role}!={partner_domain.role}",
-            }
-
-    screen = screen_domain_pair_universal_fiber(
-        primary_domain,
-        partner_domain,
-        assay_window=assay_window,
-    )
-    if not bool(screen["interval_feasible"]):
-        return {
-            "ok": False,
-            "operator": op,
-            "screen": screen,
-            "interval_feasible": False,
-            "endpoint_feasible": bool(screen["endpoint_feasible"]),
-            "universal_fiber_nonempty": None,
-            "checked_temperature_c": screen["checked_temperature_c"],
-            "solver_backend": screen["solver_backend"],
-            "claim_scope": screen["claim_scope"],
-            "reason": screen.get("reason", "incompatible_domain_ports"),
-        }
-
-    linker_seq = _synthesize_flexible_linker(int(screen["witness_linker_len_aa"]))
-    chimera_seq = f"{primary_domain.sequence}{linker_seq}{partner_domain.sequence}"
-    return {
-        "ok": True,
-        "operator": op,
-        "chimera_id": f"{primary_domain.domain_id}__{op}__{partner_domain.domain_id}",
-        "n_domain_id": primary_domain.domain_id,
-        "c_domain_id": partner_domain.domain_id,
-        "linker_sequence": linker_seq,
-        "linker_length_aa": len(linker_seq),
-        "witness_delta_bp": screen["witness_delta_bp"],
-        "witness_effective_step_bp": screen["witness_effective_step_bp"],
-        "chimera_sequence": chimera_seq,
-        "assay_overlap": screen["assay_overlap"],
-        "screen": screen,
-        "interval_feasible": bool(screen["interval_feasible"]),
-        "endpoint_feasible": bool(screen["endpoint_feasible"]),
-        "universal_fiber_nonempty": None,
-        "checked_temperature_c": screen["checked_temperature_c"],
-        "solver_backend": screen["solver_backend"],
-        "claim_scope": screen["claim_scope"],
-    }
 
 
 # Backward-compatible alias

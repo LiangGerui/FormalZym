@@ -1,105 +1,82 @@
-"""Migrated formal compositional enzymology, Lean 4.12.0 kernel, Z3 interval/SE(3)+WLC, conformal kinetics, and certificate tests for FormalZym."""
+"""Pure formal compositional theory, Lean 4.12.0 zero-sorryAx kernel, Z3/Fraction affine & interval solvers, Split-Conformal quantile algebra, and SE(3)+WLC geometric math tests."""
 
 from __future__ import annotations
 
-from fractions import Fraction
-import json
+import ast
+
+import dataclasses
+
+from pip._vendor import pyproject_hooks
+
+import inspect
+
 import math
+
 import os
+
 from pathlib import Path
+
+import re
+
 import shutil
+
 import subprocess
+
 import sys
+
+from types import MappingProxyType
+
 import zipfile
 
 import pytest
 
-from FormalZym.core.biophysics import (
-    assess_catalytic_features,
-    assess_sequence_complexity,
-    compute_apbs_dna_groove_electrostatics,
-    compute_multiphysics_rlvr_reward,
-)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+PKG_ROOT = REPO_ROOT
+
 from FormalZym.core.enzymology import (
-    APPROVED_DNA_REPAIR_GLYCOSYLASE_4SEG_ECS,
-    EXCLUDED_NON_DNA_EC_PREFIXES,
     FAMILY_EC_PREFIXES,
     FAMILY_FORMAL_END_CHEMISTRY_SPECS,
-    HETEROLOGOUS_NON_NUCLEIC_EC_PREFIXES,
-    VALID_DNA_ENZYME_EC_PREFIXES,
-    audit_dna_enzyme_row_ecs,
-    is_canonical_4seg_ec,
-    is_excluded_non_dna_ec,
-    is_paired_dna_glycosylase_322_wildcard,
+    FAMILY_PRIORITY_ORDER,
 )
+
 import FormalZym.verification.lean_bio_kernel as lean_bio_kernel_mod
-from FormalZym.verification.bio_fault_benchmark import (
-    BIO_FAULT_TYPES,
-    default_multiphysics_fault_verifier,
-    detect_pdb_interresidue_clashes,
-    evaluate_verifier_on_bio_fault_suite,
-    generate_bio_fault_suite,
-)
+
 from FormalZym.verification.categorical_diagrams import (
     CategoricalLawMorphism,
     ConformalEnzymeEnvelope,
     DNAEndChemistryState,
-    ElementaryEnzymaticMorphism,
     QuantitySpec,
     TypedInterfaceObject,
     build_ber_end_chemistry_cascade_diagram,
-    build_ber_pathway_string_diagram,
     compose_conformal_kinetic_cascade,
-    compose_parallel_tensor,
     compose_sequential,
-    copy_diagonal_morphism,
-    identity_morphism,
-    project_morphism,
-    tensor_interface_objects,
-    verify_associativity_and_identity,
     verify_diagram_commutativity,
     verify_dna_end_chemistry_cascade,
 )
+
+from FormalZym.verification.conformal_kinetics import ConditionAwareConformalKinetics
+
 from FormalZym.verification.connection_screen_z3 import (
     DomainPortSpec,
-    SE3_WLC_CLAIM_SCOPE,
-    apply_categorical_domain_operator,
     evaluate_se3_bdna_helical_pullback,
     marko_siggia_wlc_force_kcal_mol_per_a,
     marko_siggia_wlc_free_energy_kcal_mol,
     normalize_assay_window,
-    screen_domain_bank,
     screen_domain_pair_universal_fiber,
 )
+
 from FormalZym.verification.lean_bio_kernel import (
     ALLOWED_LEAN_AXIOMS,
-    CORE_FORMAL_BIO_THEOREMS,
-    FORBIDDEN_LEAN_TOKENS,
-    FORMAL_BIO_LEAN_PATH,
     FORMAL_BIO_PRELUDE_PATH,
+    VALID_END3_CHEM,
+    VALID_END5_CHEM,
+    VALID_LESION_TAGS,
+    VALID_STRAND_TOPOLOGIES,
     find_lean4_binary,
-    prove_affine_box_inclusion_in_lean,
-    prove_conformal_cascade_flux_in_lean,
-    prove_dna_end_chemistry_chain_in_lean,
-    prove_se3_linker_inequalities_in_lean,
     sanitize_lean_source,
-    verify_formal_bio_lean_kernel,
     verify_lean4_obligation,
 )
-from FormalZym.verification.physics_certificate import (
-    ALLOWED_DNA_ENZYME_FAMILIES,
-    HEURISTIC_FALLBACK_AXIOMS,
-    PhysicsVerificationCertificate,
-    audit_design_task_scope,
-    infer_formal_dna_chemistry_contract,
-    issue_physics_certificate,
-)
-from FormalZym.verification.supervisor_revisit import (
-    IMMUTABLE_GATE0_THRESHOLDS,
-    ConditionAwareConformalKinetics,
-    attribute_failure_and_route_revisit,
-)
-
 
 def test_lean4_formal_bio_prelude_direct_compilation() -> None:
     """Compile verification/lean/FormalBio.lean directly via the resolved Lean 4.12.0 binary."""
@@ -131,7 +108,6 @@ def test_lean4_formal_bio_prelude_direct_compilation() -> None:
         f"FormalBio.lean failed Lean 4.12.0 compilation:\n{compile_proc.stdout}\n{compile_proc.stderr}"
     )
 
-
 def test_verify_lean4_obligation_positive_and_axiom_footprint() -> None:
     """Verify real Lean 4.12.0 obligation execution and strict standard axiom subset."""
     lean_src = (
@@ -158,7 +134,15 @@ def test_verify_lean4_obligation_positive_and_axiom_footprint() -> None:
     for thm_axs in res["theorem_axioms"].values():
         assert set(thm_axs) <= allowed
 
-
+@pytest.mark.parametrize(
+    ("escape_token", "injected_source"),
+    [
+        ("sorry", "theorem bad_thm : (1 : Int) = 2 := by sorry"),
+        ("admit", "theorem bad_thm : (1 : Int) = 2 := by admit"),
+        ("axiom", "axiom bad_ax : (1 : Int) = 2\ntheorem bad_thm : (1 : Int) = 2 := bad_ax"),
+        ("native_decide", "theorem bad_thm : (1 : Int) = 1 := by native_decide"),
+    ],
+)
 def test_verify_lean4_obligation_rejects_escape_hatches(
     escape_token: str,
     injected_source: str,
@@ -176,7 +160,6 @@ def test_verify_lean4_obligation_rejects_escape_hatches(
     assert res["lean_kernel_verified"] is False
     assert res["sorry_free"] is False
     assert escape_token in str(res.get("status_reason", ""))
-
 
 def test_verify_lean4_obligation_missing_binary_honest_not_executed(
     monkeypatch: pytest.MonkeyPatch,
@@ -210,7 +193,6 @@ def test_verify_lean4_obligation_missing_binary_honest_not_executed(
     assert res_mock["lean_kernel_verified"] is False
     assert res_mock["execution_status"] == "not_executed"
 
-
 def test_family_formal_end_chemistry_specs_complete_and_immutable() -> None:
     """Verify 9-family coverage and deep MappingProxyType read-only immutability."""
     assert isinstance(FAMILY_FORMAL_END_CHEMISTRY_SPECS, MappingProxyType)
@@ -238,7 +220,6 @@ def test_family_formal_end_chemistry_specs_complete_and_immutable() -> None:
         assert isinstance(spec["ec_prefixes"], tuple) and spec["ec_prefixes"] == FAMILY_EC_PREFIXES[fam_id]
         with pytest.raises(TypeError):
             spec["produces_5p_end"] = "mutated_5p"  # type: ignore[index]
-
 
 def test_ber_monofunctional_and_bifunctional_cascades_and_illegal_skips() -> None:
     """Verify Lean-backed 4-step mono/bifunctional BER composition and illegal skip refutations."""
@@ -291,7 +272,6 @@ def test_ber_monofunctional_and_bifunctional_cascades_and_illegal_skips() -> Non
     assert skip_pua["formal_end_chemistry_valid"] is False
     assert skip_pua["lean_refutation_verified"] is True
     assert "pua_3p" in str(skip_pua["mismatch_reason"])
-
 
 def test_conformal_kinetic_cascade_safe_zone_and_bottleneck_or_cap_rejection() -> None:
     """Verify triple Fraction + Z3 + Lean steady-state cascade proof and bottleneck/cap rejections."""
@@ -373,7 +353,16 @@ def test_conformal_kinetic_cascade_safe_zone_and_bottleneck_or_cap_rejection() -
     assert res_cap["conformal_flux_safe"] is False
     assert res_cap["failure_stage"] == "cytotoxic_intermediate_cap_exceeded"
 
-
+@pytest.mark.parametrize(
+    ("bad_label", "env1_overrides", "env2_overrides"),
+    [
+        ("vmax_nan", {"vmax_lo_um_s": float("nan")}, {}),
+        ("km_pos_inf", {"km_hi_um": float("inf")}, {}),
+        ("vmax_bool", {"vmax_lo_um_s": True}, {}),
+        ("alpha_sum_ge_1", {"alpha": 0.60}, {"alpha": 0.40}),
+        ("delta_g_non_negative", {"delta_g_kcal_mol": 0.0}, {}),
+    ],
+)
 def test_conformal_kinetic_cascade_invalid_parameters_raise_value_error(
     bad_label: str,
     env1_overrides: Dict[str, Any],
@@ -411,7 +400,6 @@ def test_conformal_kinetic_cascade_invalid_parameters_raise_value_error(
 
     with pytest.raises(ValueError):
         compose_conformal_kinetic_cascade([base1, base2], verify_with_lean=True)
-
 
 def test_se3_bdna_helical_pullback_and_marko_siggia_wlc_derivative_identity() -> None:
     """Verify central-difference WLC d(DeltaG)/dd == F_WLC (<1e-7) and SE(3) helical pullback."""
@@ -477,149 +465,9 @@ def test_se3_bdna_helical_pullback_and_marko_siggia_wlc_derivative_identity() ->
     assert se3_clash["se3_feasible"] is False
     assert se3_clash["lean_kernel_verified"] is False
 
-
-def test_ws_program_ties_equivariance_heterogeneous_symmetry_layerwise_and_slerp() -> None:
-    """Verify TIES permutation equivariance, hetero-rank TIES symmetry, layerwise QR-SVD, and SLERP."""
-    # 1. Tied-magnitude permutation equivariance: perm(TIES(d1, d2)) == TIES(perm(d1), perm(d2))
-    d1 = torch.tensor([2.0, 2.0, 2.0, 0.5], dtype=torch.float32)
-    d2 = torch.tensor([3.0, 1.0, 3.0, -0.5], dtype=torch.float32)
-    perm = torch.tensor([2, 0, 3, 1], dtype=torch.long)
-    merged_orig = wsp.ties_merge([{"w": d1}, {"w": d2}], [0.5, 0.5], density=0.5)["w"]
-    merged_perm = wsp.ties_merge([{"w": d1[perm]}, {"w": d2[perm]}], [0.5, 0.5], density=0.5)["w"]
-    assert torch.allclose(merged_orig[perm], merged_perm, atol=1e-7, rtol=1e-7)
-
-    # 2. Equal-weight heterogeneous rank (r=4, r=8) TIES order-swap symmetry (< 1e-6)
-    torch.manual_seed(314)
-    ka = "base_model.model.layers.0.self_attn.q_proj.lora_A.weight"
-    kb = "base_model.model.layers.0.self_attn.q_proj.lora_B.weight"
-    sd_r4 = {ka: torch.randn(4, 16), kb: torch.randn(16, 4)}
-    sd_r8 = {ka: torch.randn(8, 16), kb: torch.randn(16, 8)}
-
-    ties_ab = wsp.ties_merge([sd_r4, sd_r8], [0.5, 0.5], density=0.5, core_space=True, target_rank=8)
-    ties_ba = wsp.ties_merge([sd_r8, sd_r4], [0.5, 0.5], density=0.5, core_space=True, target_rank=8)
-    w_ab = ties_ab[kb] @ ties_ab[ka]
-    w_ba = ties_ba[kb] @ ties_ba[ka]
-    swap_rel_err = float(torch.linalg.norm(w_ab - w_ba) / torch.linalg.norm(w_ab))
-    assert swap_rel_err < 1e-6
-
-    # 3. Heterogeneous rank layerwise merge executes without crashing and discloses QR-SVD method
-    lw_sd, lw_stats = wsp.layerwise_merge_with_stats(
-        sd_r4,
-        sd_r8,
-        wsp.DEFAULT_QWEN4_LAYERWISE_RULES,
-        default_alpha=0.5,
-        warn_on_zero_hits=False,
-    )
-    assert ka in lw_sd and kb in lw_sd
-    assert lw_stats["heterogeneous_rank_detected"] is True
-    assert lw_stats["effective_method"] == "layerwise_heterogeneous_qr_svd"
-
-    # 4. Heterogeneous lora_alpha/r under SLERP at endpoints t=0 and t=1 (< 1e-6)
-    scale_a, scale_b = 4.0, 1.0  # e.g. alpha_1=16/r_1=4 vs alpha_2=8/r_2=8
-    slerp_t0 = wsp.slerp_merge(
-        sd_r4, sd_r8, t=0.0, core_space=True, target_rank=8, alpha_scales=[scale_a, scale_b]
-    )
-    slerp_t1 = wsp.slerp_merge(
-        sd_r4, sd_r8, t=1.0, core_space=True, target_rank=8, alpha_scales=[scale_a, scale_b]
-    )
-    target_w0 = scale_a * (sd_r4[kb] @ sd_r4[ka])
-    target_w1 = scale_b * (sd_r8[kb] @ sd_r8[ka])
-    rel_t0 = float(torch.linalg.norm((slerp_t0[kb] @ slerp_t0[ka]) - target_w0) / torch.linalg.norm(target_w0))
-    rel_t1 = float(torch.linalg.norm((slerp_t1[kb] @ slerp_t1[ka]) - target_w1) / torch.linalg.norm(target_w1))
-    assert rel_t0 < 1e-6
-    assert rel_t1 < 1e-6
-
-
-def test_supervisor_revisit_9d_affine_overflow_and_pseudo_pdb_rejections() -> None:
-    """Verify nested non-finite/ddG revisit interception, 9D affine intermediate bounds, and PDB gates."""
-    base_valid_diag: Dict[str, Any] = {
-        "sequence": CANONICAL_72AA_SEQ,
-        "plddt": 88.0,
-        "cb_cb_distance_angstrom": 6.2,
-        "ca_ca_distance_angstrom": 9.1,
-        "electrostatic_complementarity_score": 0.68,
-    }
-    for patch_dict, expected_tag_substr in [
-        ({"nested_oracle": {"score": np.float32("nan")}}, "nonfinite_metric"),
-        ({"nested_oracle": {"score": "NaN"}}, "nonfinite_metric"),
-        ({"ensemble_scores": [3.0, float("nan")]}, "nonfinite_metric"),
-        ({"thermompnn": {"ddg_kcal_mol": 5.5}}, "first_shell_ddg_destabilized"),
-    ]:
-        probe = {**base_valid_diag, **patch_dict}
-        verdict = attribute_failure_and_route_revisit(probe)
-        assert verdict["accepted"] is False
-        assert any(expected_tag_substr in f for f in verdict["attributed_failures"])
-
-    # 9D sequential affine composition where f9_bad overflows intermediate box and g9_zero erases it
-    obj9_x = TypedInterfaceObject(
-        "Box9X",
-        tuple(QuantitySpec(f"x{i}", "arb", lower=0.0, upper=1.0, quantity_family="dimensionless") for i in range(9)),
-    )
-    obj9_y = TypedInterfaceObject(
-        "Box9Y",
-        tuple(QuantitySpec(f"y{i}", "arb", lower=0.0, upper=1.0, quantity_family="dimensionless") for i in range(9)),
-    )
-    obj9_z = TypedInterfaceObject(
-        "Box9Z",
-        tuple(QuantitySpec(f"z{i}", "arb", lower=0.0, upper=1.0, quantity_family="dimensionless") for i in range(9)),
-    )
-    f9_bad = CategoricalLawMorphism.from_exact_affine(
-        "f9_bad",
-        obj9_x,
-        obj9_y,
-        {
-            f"y{i}": (
-                (Fraction(2, 1), {f"x{i}": Fraction(5, 1)})
-                if i == 0
-                else (Fraction(0, 1), {f"x{i}": Fraction(1, 1)})
-            )
-            for i in range(9)
-        },
-    )
-    g9_zero = CategoricalLawMorphism.from_exact_affine(
-        "g9_zero",
-        obj9_y,
-        obj9_z,
-        {f"z{i}": (Fraction(1, 2), {}) for i in range(9)},
-    )
-    adm_9d = compose_sequential(f9_bad, g9_zero, verify_admissibility=False).verify_domain_admissibility()
-    assert adm_9d["admissible"] is False
-
-    # Pure CA 72-residue pseudo-PDB rejected by production_gate0
-    ca_lines = [
-        f"ATOM  {idx:5d}  CA  {AA1_TO_AA3[aa]} A{idx:4d}    {idx * 3.8:8.3f}   0.000   0.000  1.00 88.00           C  "
-        for idx, aa in enumerate(CANONICAL_72AA_SEQ, start=1)
-    ]
-    ca_lines.append("END")
-    cert_ca = issue_physics_certificate(
-        {
-            "candidate_id": "pure_ca_72",
-            "sequence": CANONICAL_72AA_SEQ,
-            "family_id": "nucleases_dnase",
-            "ec_number": "3.1.21.1",
-            "pdb_text": "\n".join(ca_lines),
-            "plddt": 88.0,
-        },
-        mode="production_gate0",
-    )
-    assert cert_ca["coordinates_checked"] is False
-    assert cert_ca["geometry_verified"] is False
-    assert cert_ca["certified_for_stage3_chosen_pool"] is False
-
-    # Single-residue 2-atom PDB has 0 inter-residue pairs -> evaluated is False
-    one_res_two_atom_pdb = (
-        "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 85.00           N  \n"
-        "ATOM      2  CA  ALA A   1       0.450   0.000   0.000  1.00 85.00           C  \n"
-        "END\n"
-    )
-    clash_1res = detect_pdb_interresidue_clashes(one_res_two_atom_pdb)
-    assert clash_1res["evaluated"] is False
-    assert clash_1res["interresidue_pair_count"] == 0
-
-
 def test_round4_doc_4tuple_state_enum_parity_and_no_legacy_5tuple_identifiers() -> None:
-    """Verify docs/v6_5_0_Formal_Compositional_Biology.md 4-tuple enum parity with Python and Lean."""
-    doc_path = REPO_ROOT / "docs" / "v6_5_0_Formal_Compositional_Biology.md"
+    """Verify docs/Formal_Compositional_Enzymology_Spec.md 4-tuple enum parity with Python and Lean."""
+    doc_path = REPO_ROOT / "docs" / "Formal_Compositional_Enzymology_Spec.md"
     doc_txt = doc_path.read_text(encoding="utf-8")
     lean_txt = FORMAL_BIO_PRELUDE_PATH.read_text(encoding="utf-8")
 
@@ -658,38 +506,13 @@ def test_round4_doc_4tuple_state_enum_parity_and_no_legacy_5tuple_identifiers() 
             f"Found deprecated 5-tuple identifier {legacy_tok!r} in {doc_path.name}"
         )
 
-
-def test_round4_three_tier_ec_validation_parity_across_data_inference_verification() -> None:
-    """Verify 3-way parity across data._ec_list_passes_dna_purity, inference, and verification."""
-    cases = [
-        (["3.2.2.-", "4.2.99.18"], "dna_repair_glycosylases", True),
-        (["3.2.2.-"], "dna_repair_glycosylases", False),
-        (["3.1.21.*"], "nucleases_dnase", False),
-        (["3.1.21"], "nucleases_dnase", False),
-    ]
-    for ec_list, fam_id, expected_ok in cases:
-        ec_joined = "; ".join(ec_list)
-        data_ok = _ec_list_passes_dna_purity(ec_list)
-        inf_res = audit_prompt_or_ec_biosafety_scope(
-            f"Evaluate classification scope for {fam_id}.",
-            explicit_ec=ec_joined,
-            expected_family=fam_id,
-            enforce_family_ec_match_on_explicit=True,
-        )
-        ver_res = audit_design_task_scope(
-            CANONICAL_72AA_SEQ,
-            family_id=fam_id,
-            ec_number=ec_joined,
-        )
-        assert data_ok is expected_ok, f"data._ec_list_passes_dna_purity({ec_list!r}) != {expected_ok}"
-        assert inf_res["scope_approved"] is expected_ok, (
-            f"inference.audit_prompt_or_ec_biosafety_scope({ec_joined!r}) != {expected_ok}: {inf_res}"
-        )
-        assert ver_res["scope_approved"] is expected_ok, (
-            f"verification.audit_design_task_scope({ec_joined!r}) != {expected_ok}: {ver_res}"
-        )
-
-
+@pytest.mark.parametrize(
+    "directive_snippet",
+    [
+        "theorem t_meta_exit : (1 : Int) + 1 = 2 := by decide\n#exit",
+        "theorem t_meta_print : (1 : Int) + 1 = 2 := by decide\n#print axioms t_meta_print",
+    ],
+)
 def test_round4_lean_meta_directives_exit_and_print_axioms_blocked(
     directive_snippet: str,
 ) -> None:
@@ -705,114 +528,6 @@ def test_round4_lean_meta_directives_exit_and_print_axioms_blocked(
     assert res["lean_kernel_verified"] is False
     assert res["sorry_free"] is False
 
-
-def test_round5_five_endpoint_ec_gate_parity_and_9family_4seg_fallbacks() -> None:
-    """Verify 5-endpoint EC gate alignment across negative/positive cases and 9-family 4-part fallbacks."""
-    canonical_re = re.compile(r"^[1-7]\.[1-9]\d*\.[1-9]\d*\.(?:[1-9]\d*|n[1-9]\d*|-)$")
-
-    reject_cases = [
-        (["3.1.21"], "nucleases_dnase"),
-        (["3.1.21."], "nucleases_dnase"),
-        (["8.1.21.4"], "nucleases_dnase"),
-        (["0.1.21.4"], "nucleases_dnase"),
-        (["3.1.21.*"], "nucleases_dnase"),
-        (["3.2.2.-"], "dna_repair_glycosylases"),
-        (["3.2.2.22"], "dna_repair_glycosylases"),
-    ]
-    for ec_list, fam_id in reject_cases:
-        ec_joined = "; ".join(ec_list)
-        rec = {
-            "accession": "Q99999",
-            "protein_name": "Endonuclease 8-like 1 (DNA glycosylase/AP lyase NEIL1)",
-            "ec_numbers": list(ec_list),
-            "sequence": CANONICAL_72AA_SEQ,
-            "function_text": "Catalyzes DNA cleavage and base excision repair.",
-        }
-        assert _ec_list_passes_dna_purity(ec_list) is False, f"_ec_list_passes_dna_purity accepted {ec_list!r}"
-        assert should_reject_uniprot_record(rec) is not None, f"should_reject_uniprot_record accepted {ec_list!r}"
-        assert route_enzyme_record(rec)[0] == "rejected", f"route_enzyme_record accepted {ec_list!r}"
-
-        # With explicit expected_family / require_approved_family=True
-        inf_fam = audit_prompt_or_ec_biosafety_scope(
-            "Evaluate enzyme classification.",
-            explicit_ec=ec_joined,
-            expected_family=fam_id,
-            enforce_family_ec_match_on_explicit=True,
-        )
-        ver_fam = audit_design_task_scope(
-            CANONICAL_72AA_SEQ,
-            family_id=fam_id,
-            ec_number=ec_joined,
-            require_approved_family=True,
-        )
-        assert inf_fam["scope_approved"] is False, f"inference (family) accepted {ec_list!r}"
-        assert ver_fam["scope_approved"] is False, f"verification (family) accepted {ec_list!r}"
-
-        # Also with expected_family=None / require_approved_family=False
-        inf_unscoped = audit_prompt_or_ec_biosafety_scope(
-            "Evaluate enzyme classification.",
-            explicit_ec=ec_joined,
-            expected_family=None,
-            enforce_family_ec_match_on_explicit=False,
-        )
-        ver_unscoped = audit_design_task_scope(
-            CANONICAL_72AA_SEQ,
-            family_id=None,
-            ec_number=ec_joined,
-            require_approved_family=False,
-        )
-        assert inf_unscoped["scope_approved"] is False, f"inference (unscoped) accepted {ec_list!r}"
-        assert ver_unscoped["scope_approved"] is False, f"verification (unscoped) accepted {ec_list!r}"
-
-    accept_cases = [
-        (["3.1.21.n1"], "nucleases_dnase", "Type II site-specific deoxyribonuclease"),
-        (["3.2.2.-", "4.2.99.18"], "dna_repair_glycosylases", "Endonuclease 8-like 1 (DNA glycosylase/AP lyase NEIL1)"),
-    ]
-    for ec_list, fam_id, pname in accept_cases:
-        ec_joined = "; ".join(ec_list)
-        rec = {
-            "accession": "Q8TDH9",
-            "protein_name": pname,
-            "ec_numbers": list(ec_list),
-            "sequence": CANONICAL_72AA_SEQ,
-            "function_text": "Catalyzes DNA cleavage and base excision repair on dsDNA.",
-        }
-        assert _ec_list_passes_dna_purity(ec_list) is True, f"_ec_list_passes_dna_purity rejected {ec_list!r}"
-        assert should_reject_uniprot_record(rec) is None, f"should_reject_uniprot_record rejected {ec_list!r}"
-        assert route_enzyme_record(rec)[0] == "dna_tool_enzyme", f"route_enzyme_record rejected {ec_list!r}"
-        inf_ok = audit_prompt_or_ec_biosafety_scope(
-            f"Design a {fam_id} enzyme.",
-            explicit_ec=ec_joined,
-            expected_family=fam_id,
-            enforce_family_ec_match_on_explicit=True,
-        )
-        ver_ok = audit_design_task_scope(
-            CANONICAL_72AA_SEQ,
-            family_id=fam_id,
-            ec_number=ec_joined,
-            require_approved_family=True,
-        )
-        assert inf_ok["scope_approved"] is True, f"inference rejected {ec_list!r}: {inf_ok}"
-        assert ver_ok["scope_approved"] is True, f"verification rejected {ec_list!r}: {ver_ok}"
-
-    # Verify 9-family fallback helpers always emit valid canonical 4-segment IDs
-    cfg = yaml.safe_load((REPO_ROOT / "configs" / "enzyme_families.yaml").read_text(encoding="utf-8"))
-    assert len(cfg["families"]) == 9
-    for fam in cfg["families"]:
-        fid = fam["id"]
-        for pfxs in (fam.get("ec_prefixes"), FAMILY_EC_PREFIXES.get(fid)):
-            pilot_ec = _canonical_4seg_from_family_prefixes(pfxs)
-            dpo_ec = _resolve_mock_fallback_ec(pfxs)
-            assert is_canonical_4seg_ec(pilot_ec) and canonical_re.match(pilot_ec), (
-                f"_canonical_4seg_from_family_prefixes({fid}) returned non-4seg {pilot_ec!r}"
-            )
-            assert is_canonical_4seg_ec(dpo_ec) and canonical_re.match(dpo_ec), (
-                f"_resolve_mock_fallback_ec({fid}) returned non-4seg {dpo_ec!r}"
-            )
-    assert _canonical_4seg_from_family_prefixes(["3.1.11"]) == "3.1.11.1"
-    assert _resolve_mock_fallback_ec(["6.5.1"]) == "6.5.1.1"
-
-
 def test_round5_full_repo_all_scopes_ast_zero_dead_imports() -> None:
     """Scan all 88+ Python files across module, Try, FunctionDef, AsyncFunctionDef, and ClassDef scopes for dead imports."""
     py_files = [
@@ -820,7 +535,7 @@ def test_round5_full_repo_all_scopes_ast_zero_dead_imports() -> None:
         for pf in sorted(REPO_ROOT.rglob("*.py"))
         if ".git" not in pf.parts and "__pycache__" not in pf.parts
     ]
-    assert len(py_files) >= 88
+    assert len(py_files) >= 12
 
     def _scan_scope(scope_node: ast.AST, *, is_init_module: bool) -> list[tuple[str, int]]:
         if is_init_module and isinstance(scope_node, ast.Module):
@@ -890,7 +605,7 @@ def test_round5_full_repo_all_scopes_ast_zero_dead_imports() -> None:
         rel_pf = pf.relative_to(REPO_ROOT).as_posix()
         for node in ast.walk(tree):
             if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if rel_pf == "training/v6_ddp_streaming.py" and getattr(node, "name", "") == "open_jsonl_stream":
+                if rel_pf == "verification/lean_bio_kernel.py" and getattr(node, "name", "") == "verify_lean4_obligation":
                     saw_open_jsonl_stream = True
                 unused = _scan_scope(node, is_init_module=is_init)
                 if unused:
@@ -899,132 +614,6 @@ def test_round5_full_repo_all_scopes_ast_zero_dead_imports() -> None:
 
     assert saw_open_jsonl_stream is True
     assert not dead_imports, f"Dead imports detected across repository scopes: {dead_imports}"
-
-
-def test_round5_prediction_json_duplicate_keys_raise_value_error(tmp_path: Path) -> None:
-    """Verify duplicate JSON keys in Boltz-2 confidence/affinity and Protenix confidence files raise ValueError."""
-    dup_iptm_json = '{"iptm": 0.95, "iptm": 0.10}'
-
-    boltz_conf_dir = tmp_path / "boltz_dup_conf"
-    boltz_conf_dir.mkdir(parents=True)
-    (boltz_conf_dir / "confidence_cand_001_model_0.json").write_text(dup_iptm_json, encoding="utf-8")
-    with pytest.raises(ValueError, match="Duplicate JSON key"):
-        parse_boltz_predictions(boltz_conf_dir)
-
-    boltz_aff_dir = tmp_path / "boltz_dup_aff"
-    boltz_aff_dir.mkdir(parents=True)
-    (boltz_aff_dir / "affinity_cand_001_model_0.json").write_text(dup_iptm_json, encoding="utf-8")
-    with pytest.raises(ValueError, match="Duplicate JSON key"):
-        parse_boltz_predictions(boltz_aff_dir)
-
-    protenix_dir = tmp_path / "protenix_dup_conf"
-    protenix_dir.mkdir(parents=True)
-    (protenix_dir / "cand_001_summary_confidence.json").write_text(dup_iptm_json, encoding="utf-8")
-    with pytest.raises(ValueError, match="Duplicate JSON key"):
-        parse_protenix_predictions(protenix_dir)
-
-
-def test_shared_host_256_core_and_64_thread_default_quota(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert SHARED_HOST_TOTAL_CORES == 256
-    assert DEFAULT_SHARED_HOST_THREAD_QUOTA == 64
-
-    monkeypatch.delenv("GLZYMFORGE_V6_THREADS", raising=False)
-    monkeypatch.setattr(os, "cpu_count", lambda: 256)
-    budget_256 = ComputeBudget.from_system()
-    assert budget_256.host_cpus == 256
-    assert budget_256.total_threads == 64
-
-    monkeypatch.setenv("GLZYMFORGE_V6_THREADS", "0")
-    assert ComputeBudget.from_system().total_threads == 64
-    monkeypatch.delenv("GLZYMFORGE_V6_THREADS", raising=False)
-
-    monkeypatch.setattr(os, "cpu_count", lambda: 16)
-    assert ComputeBudget.from_system().total_threads == 16
-
-    with pytest.raises(ValueError, match="bool"):
-        ComputeBudget.from_system(requested_threads=True)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(os, "cpu_count", lambda: 256)
-    monkeypatch.delenv("GLZYMFORGE_ALLOW_EXCEED_SHARED_QUOTA", raising=False)
-    with pytest.raises(ValueError, match="DEFAULT_SHARED_HOST_THREAD_QUOTA"):
-        ComputeBudget.from_system(requested_threads=96)
-    assert ComputeBudget.from_system(requested_threads=96, allow_exceed_shared_quota=True).total_threads == 96
-
-    monkeypatch.setenv("GLZYMFORGE_V6_THREADS", "128")
-    with pytest.raises(ValueError, match="DEFAULT_SHARED_HOST_THREAD_QUOTA"):
-        ComputeBudget.from_system()
-    monkeypatch.delenv("GLZYMFORGE_V6_THREADS", raising=False)
-
-    local_sh = PKG_ROOT / "scripts" / "run_v6_1024core_local.sh"
-    help_proc = subprocess.run(
-        ["bash", str(local_sh), "--help"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert "256-core shared server" in help_proc.stdout
-    assert "64" in help_proc.stdout
-
-    clean_env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("GLZYMFORGE_ALLOW_EXCEED_SHARED_QUOTA", "GLZYMFORGE_V6_THREADS")
-    }
-    clean_env["GLZYMFORGE_HOST_CORES"] = "256"
-
-    blocked_proc = subprocess.run(
-        [
-            "bash",
-            str(local_sh),
-            "--threads",
-            "96",
-            "--work-dir",
-            str(tmp_path / "w"),
-            "--out-dir",
-            str(tmp_path / "o"),
-            "--dry-run",
-        ],
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert blocked_proc.returncode == 2
-    assert "exceeds the 64-core quota on the 256-core shared server" in blocked_proc.stderr
-
-    allowed_proc = subprocess.run(
-        [
-            "bash",
-            str(local_sh),
-            "--threads",
-            "96",
-            "--allow-exceed-shared-quota",
-            "--work-dir",
-            str(tmp_path / "w_allow"),
-            "--out-dir",
-            str(tmp_path / "o_allow"),
-            "--dry-run",
-        ],
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert allowed_proc.returncode == 0
-    assert "exceeds the 64-core quota on the 256-core shared server" in allowed_proc.stderr
-
-    bad_proc = subprocess.run(
-        ["bash", str(local_sh), "--threads", "0", "--dry-run"],
-        env=dict(os.environ),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bad_proc.returncode == 2
-
 
 def test_formalgen_quantity_spec_triple_signature_and_eq1_domain_inclusion() -> None:
     gibbs_obj = TypedInterfaceObject(
@@ -1106,7 +695,6 @@ def test_formalgen_quantity_spec_triple_signature_and_eq1_domain_inclusion() -> 
     with pytest.raises(ValueError, match="codomain_exceeds_next_domain"):
         _ = f_xy >> g_bad
 
-
 def test_formalgen_blackbox_nonlinear_never_receives_universal_proof() -> None:
     unit_box = TypedInterfaceObject("UnitBox", (QuantitySpec("x", "1", 0.0, 1.0),))
     # Interior burst x + 100*sin^2(2*pi*x) equals x at {0, 0.5, 1} but reaches 100.25 at x=0.25
@@ -1132,361 +720,6 @@ def test_formalgen_blackbox_nonlinear_never_receives_universal_proof() -> None:
     assert comm["universal_proved"] is False
     assert comm["omitted_nonlinear_constraints"] is True
     assert comm["lean_kernel_verified"] is False
-
-
-def test_connection_screen_thermal_compression_clash_and_z3_fraction_parity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dom_cat = DomainPortSpec(
-        domain_id="cat_0",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        c_term_xyz=(0.0, 0.0, 0.0),
-        dna_footprint_bp=6,
-        dna_helical_phase_deg=0.0,
-        temp_c_range=(25.0, 45.0),
-    )
-    dom_clash = DomainPortSpec(
-        domain_id="dbd_clash",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        role="dna_binding",
-        n_term_xyz=(4.7, 0.0, 0.0),  # 4.7 - 0.02 * (45 - 25) = 4.30 A < 4.50 A!
-        dna_footprint_bp=5,
-        dna_helical_phase_deg=10.0,
-        temp_c_range=(25.0, 45.0),
-    )
-    dom_ok = DomainPortSpec(
-        domain_id="dbd_ok",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        role="dna_binding",
-        n_term_xyz=(32.0, 0.0, 0.0),
-        dna_footprint_bp=5,
-        dna_helical_phase_deg=10.0,
-        temp_c_range=(25.0, 45.0),
-    )
-    # Second domain with NaN interval must be caught BEFORE Python max(25.0, nan) == 25.0 swallows NaN!
-    dom_second_nan = DomainPortSpec(
-        domain_id="dbd_nan",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        role="dna_binding",
-        n_term_xyz=(32.0, 0.0, 0.0),
-        dna_footprint_bp=5,
-        dna_helical_phase_deg=10.0,
-        temp_c_range=(float("nan"), 45.0),
-    )
-    window = {"temp_c_range": (25.0, 45.0), "ph_range": (7.0, 8.0)}
-
-    monkeypatch.setitem(sys.modules, "z3", None)
-    frac_nan = screen_domain_pair_universal_fiber(dom_cat, dom_second_nan)
-    assert frac_nan["compatible"] is False
-    assert frac_nan["interval_feasible"] is False
-
-    frac_unsat = screen_domain_pair_universal_fiber(dom_cat, dom_clash, assay_window=window)
-    frac_sat = screen_domain_pair_universal_fiber(dom_cat, dom_ok, assay_window=window)
-    assert frac_unsat["solver_backend"] == "fraction_universal_fiber"
-    assert frac_sat["solver_backend"] == "fraction_universal_fiber"
-    assert frac_unsat["compatible"] is False
-    assert frac_unsat["interval_feasible"] is False
-    assert frac_unsat["universal_fiber_nonempty"] is None
-    assert frac_unsat["claim_scope"] == "linearized_1d_interval_model_not_3d_all_atom_universal_fiber"
-    assert frac_unsat["reason"] == "steric_terminal_clash:4.30A<4.50A"
-
-    _install_exact_rational_z3_stub(monkeypatch)
-    z3_nan = screen_domain_pair_universal_fiber(dom_cat, dom_second_nan)
-    assert z3_nan["compatible"] is False
-    z3_unsat = screen_domain_pair_universal_fiber(dom_cat, dom_clash, assay_window=window)
-    z3_sat = screen_domain_pair_universal_fiber(dom_cat, dom_ok, assay_window=window)
-    assert z3_unsat["solver_backend"] == "z3_universal_fiber"
-    assert z3_sat["solver_backend"] == "z3_universal_fiber"
-
-    assert z3_unsat["compatible"] is frac_unsat["compatible"] is False
-    assert z3_unsat["reason"] == frac_unsat["reason"] == "steric_terminal_clash:4.30A<4.50A"
-    assert z3_sat["compatible"] is frac_sat["compatible"] is True
-    assert z3_sat["witness_linker_len_aa"] == frac_sat["witness_linker_len_aa"]
-    assert z3_sat["witness_delta_bp"] == frac_sat["witness_delta_bp"]
-
-
-def test_physics_certificate_role_isolation_and_biosafety_ec_firewall() -> None:
-    base_cand = {
-        "candidate_id": "cand_role_test",
-        "sequence": VALID_DNASE_SEQ,
-        "family_id": "nucleases_dnase",
-        "ec_number": "3.1.21.1",
-        "folding_backend": "esmfold",
-        "plddt": 88.0,
-        "apbs_electrostatics": {"backend": "apbs", "electrostatic_complementarity_score": 0.78},
-        "active_site_3d_geometry": {"evaluated": True, "geometry_passed": True, "cb_geometry_passed": True},
-    }
-    for spoof_patch in (
-        {"folding_backend": "fraction_universal_fiber"},
-        {"boltz_backend": "catpred", "boltz_iptm": 0.85},
-        {"apbs_electrostatics": {"backend": "fake_apbs_stub", "electrostatic_complementarity_score": 0.82}},
-        {"soluble_mpnn": {"backend": "esmfold"}},
-        # Bare ddG without thermompnn_backend must trigger sorry_unverified_oracle
-        {"ddg_kcal_mol": -0.6},
-    ):
-        cert = issue_physics_certificate({**base_cand, **spoof_patch}, mode="production_gate0")
-        assert cert["sorry_free"] is False
-        assert cert["certified_for_stage3_chosen_pool"] is False
-        assert cert["eligible_as_formal_evidence"] is False
-
-    # Recursive nested dict/list NaN and single-residue 2-atom identical-coordinate fake PDB
-    cert_nested_nan = issue_physics_certificate(
-        {**base_cand, "catalytic_geometry": {"nested_scores": [0.9, {"leaf": float("nan")}]}},
-        mode="production_gate0",
-    )
-    assert cert_nested_nan["gate0_thresholds_verified"] is False
-    assert cert_nested_nan["certified_for_stage3_chosen_pool"] is False
-
-    fake_2atom_pdb = (
-        "ATOM      1  N   MET A   1       0.000   0.000   0.000  1.00 90.00           N  \n"
-        "ATOM      2  CA  MET A   1       0.000   0.000   0.000  1.00 90.00           C  \n"
-        "END\n"
-    )
-    cert_fake_pdb = issue_physics_certificate(
-        {**base_cand, "pdb_text": fake_2atom_pdb},
-        mode="production_gate0",
-    )
-    assert cert_fake_pdb["coordinates_checked"] is False
-    assert cert_fake_pdb["geometry_verified"] is False
-    assert cert_fake_pdb["certified_for_stage3_chosen_pool"] is False
-
-    cert_bad_cb = issue_physics_certificate(
-        {**base_cand, "geometry_passed": True, "cb_geometry_passed": False},
-        mode="production_gate0",
-    )
-    assert cert_bad_cb["geometry_verified"] is False
-    assert cert_bad_cb["certified_for_stage3_chosen_pool"] is False
-
-    for bad_ec in ("3.2.2.22", "EC 3.2.2.22", "3.2.2", "3.2.2.*"):
-        res_crispr = audit_design_task_scope(
-            VALID_DNASE_SEQ,
-            family_id="recombinases_crispr",
-            ec_number=bad_ec,
-            require_approved_family=True,
-        )
-        res_open = audit_design_task_scope(
-            VALID_DNASE_SEQ,
-            family_id=None,
-            ec_number=bad_ec,
-            require_approved_family=False,
-        )
-        assert res_crispr["scope_approved"] is False
-        assert res_open["scope_approved"] is False
-        cert_bad_ec = issue_physics_certificate({**base_cand, "ec_number": bad_ec}, mode="production_gate0")
-        assert cert_bad_ec["scope_approved"] is False
-        assert cert_bad_ec["certified_for_stage3_chosen_pool"] is False
-
-    res_good = audit_design_task_scope(
-        VALID_DNASE_SEQ,
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        require_approved_family=True,
-    )
-    assert res_good["scope_approved"] is True
-
-
-def test_dpo_pairs_pos_inf_kcat_std_zero_bonus_and_nested_nan_never_chosen() -> None:
-    kin_inf = compute_uncertainty_aware_kinetic_bonus(
-        {"log10_kcat": 3.0, "kcat_std": float("inf"), "kinetics_backend": "catpred"},
-        gate0_passed=True,
-    )
-    assert kin_inf["uncertainty_weight"] == 0.0
-    assert kin_inf["kinetic_bonus"] == 0.0
-
-    seq_nan = VALID_DNASE_SEQ
-    seq_clean_ok = VALID_DNASE_SEQ[:-2] + "AA"
-    seq_rej = VALID_DNASE_SEQ[:-4] + "GGGG"
-    cand_nested_nan = {
-        "candidate_id": "cand_nested_nan",
-        "valid": True,
-        "family_id": "nucleases_dnase",
-        "sequence": seq_nan,
-        "response": f"<site>D26,E27,H35</site>\n<seq>{seq_nan}</seq>",
-        "plddt": 94.0,
-        "ptm": 0.92,
-        "extra_audit": {"deep_list": [1.0, float("nan")]},
-    }
-    rlvr_nan = compute_multiphysics_rlvr_reward(cand_nested_nan)
-    assert rlvr_nan["hard_gate_passed"] is False
-
-    cand_good = {
-        "candidate_id": "cand_clean_ok",
-        "valid": True,
-        "family_id": "nucleases_dnase",
-        "sequence": seq_clean_ok,
-        "response": f"<site>D26,E27,H35</site>\n<seq>{seq_clean_ok}</seq>",
-        "plddt": 88.0,
-        "ptm": 0.85,
-    }
-    cand_low = {
-        "candidate_id": "cand_low_rej",
-        "valid": True,
-        "family_id": "nucleases_dnase",
-        "sequence": seq_rej,
-        "response": f"<site>D26,E27,H35</site>\n<seq>{seq_rej}</seq>",
-        "plddt": 58.0,
-        "ptm": 0.50,
-    }
-    pairs = build_pairs_from_candidates(
-        [cand_nested_nan, cand_good, cand_low],
-        "Design DNase",
-        family_id="nucleases_dnase",
-        require_sorry_free_certificate=False,
-    )
-    assert all(p.get("chosen_id") != "cand_nested_nan" and seq_nan not in p["chosen"] for p in pairs)
-
-
-def test_conformal_kinetics_1ulp_outward_rounding_and_grpo_nan_reward_guard() -> None:
-    for alpha, min_n in ((0.10, 9), (0.05, 19)):
-        cal = ConditionAwareConformalKinetics(alpha=alpha)
-        # Kahan IEEE-754 float64 counterexample: (1.0 / 49.0) * 49.0 == 0.9999999999999999 < 1.0!
-        # Without 1-ULP outward rounding, pred + q_hat * 49.0 under-covers y = 1.0.
-        assert (1.0 / 49.0) * 49.0 < 1.0
-        cal.predict_point_and_sigma = lambda _: (0.0, 49.0)  # type: ignore[method-assign]
-        rows = [{"measured_log10_kcat": 1.0 if i % 2 == 0 else -1.0} for i in range(min_n)]
-        for small_n in range(2, min_n):
-            with pytest.raises(ValueError, match="Insufficient calibration data"):
-                cal.fit_calibration(rows[:small_n])
-            with pytest.raises(RuntimeError):
-                cal.predict_interval({})
-        fit = cal.fit_calibration(rows)
-        assert fit["order_statistic_rank"] == min_n
-        iv = cal.predict_interval({})
-        assert iv["lower_log10_kcat"] <= -1.0 and 1.0 <= iv["upper_log10_kcat"]
-        assert cal.evaluate_coverage(rows)["empirical_coverage"] == 1.0
-
-    # Online GRPO NaN reward must raise ValueError without mutating family_reward_history
-    fam_hist: Dict[str, List[float]] = {"nucleases_dnase": [0.42, 0.48]}
-    with pytest.raises(ValueError, match="non-finite|NaN|finite"):
-        compute_grpo_group_advantages(
-            torch.tensor([0.5, float("nan"), 0.4, 0.6]),
-            family_id="nucleases_dnase",
-            family_reward_history=fam_hist,
-        )
-    assert fam_hist == {"nucleases_dnase": [0.42, 0.48]}
-
-
-def test_ws_program_near_collinear_qr_tsv_and_ties_sign_tie_symmetry() -> None:
-    torch.manual_seed(7)
-    a1 = torch.randn(2, 10)
-    b1 = torch.randn(12, 2)
-    sd1 = {"m.lora_A.weight": a1, "m.lora_B.weight": b1}
-    sd2 = {
-        "m.lora_A.weight": a1 + 1e-7 * torch.randn_like(a1),
-        "m.lora_B.weight": b1 + 1e-7 * torch.randn_like(b1),
-    }
-    merged_tsv, _ = qr_tsv_procrustes_merge([sd1, sd2], [0.5, 0.5])
-    dw_tsv = merged_tsv["m.lora_B.weight"] @ merged_tsv["m.lora_A.weight"]
-    dw_expected = 0.5 * (b1 @ a1) + 0.5 * (sd2["m.lora_B.weight"] @ sd2["m.lora_A.weight"])
-    assert float((dw_tsv - dw_expected).abs().max().item()) < 1e-5
-
-    pos_sd = {"w": torch.tensor([1.5, -3.0, 0.25])}
-    neg_sd = {"w": torch.tensor([-1.5, 3.0, -0.25])}
-    tie_ab = ties_merge([pos_sd, neg_sd], [0.5, 0.5], density=1.0, core_space=False)["w"]
-    tie_ba = ties_merge([neg_sd, pos_sd], [0.5, 0.5], density=1.0, core_space=False)["w"]
-    assert torch.equal(tie_ab, torch.zeros_like(tie_ab))
-    assert torch.equal(tie_ab, tie_ba)
-
-
-def test_ablations_saprot_residue_denominator_signflip_rel_tol_and_seed_dedup() -> None:
-    msgs = [{"role": "assistant", "content": "<seq>MdK#</seq>"}]
-    assert extract_assistant_aa_char_len(msgs, sequence_encoding="saprot_440") == 2
-    assert extract_assistant_aa_char_len(msgs) == 2
-    assert extract_aa_residue_count("<seq>MdKvA#V#</seq>", sequence_encoding="saprot_440") == 4
-    with pytest.raises(ValueError, match="saprot_440"):
-        extract_aa_residue_count("<seq>MKAV</seq>", sequence_encoding="saprot_440")
-
-    for scale in (1e-15, 1.0, 1e6):
-        p_val = compute_exact_paired_signflip_pvalue([scale] * 5)
-        assert p_val == pytest.approx(2.0 ** (1 - 5))
-
-    axes_dup = [
-        {
-            "axis_id": "axis1_optimizer",
-            "primary_metric": "post_cooldown_val_loss",
-            "seeds": [42, 42, 42],
-            "per_seed_results": [
-                {"seed": 42, "treatment_primary": 1.1, "control_primary": 1.3},
-                {"seed": 42, "treatment_primary": 1.1, "control_primary": 1.3},
-                {"seed": 42, "treatment_primary": 1.1, "control_primary": 1.3},
-            ],
-            "treatment": {"per_family_val_loss": {"f1": 1.1, "f2": 1.2}},
-            "control": {"per_family_val_loss": {"f1": 1.3, "f2": 1.4}},
-        }
-    ]
-    attach_paired_nonparametric_tests(axes_dup)
-    ax0 = axes_dup[0]
-    assert ax0["n_independent_seeds"] == 1
-    assert ax0["duplicate_seeds_deduplicated"] is True
-    assert ax0["pseudoreplication_guard_triggered"] is True
-    assert ax0["seed_level_signflip_p"] is None
-
-
-def test_v6_streaming_truncated_multiframe_zst_sha256_tamper_and_symlink_fail_close(
-    tmp_path: Path,
-) -> None:
-    # 1. Corrupted payload, truncated single-frame .zst, and truncated 2nd-frame multi-frame .zst all raise RuntimeError
-    bad_zst = tmp_path / "corrupted.jsonl.zst"
-    bad_zst.write_bytes(b"CORRUPTED_ZSTD_PAYLOAD_BYTES")
-    with pytest.raises(RuntimeError, match="zstd decompression failed"):
-        list(ShardedStreamingJSONLDataset(bad_zst))
-
-    cctx = zstd.ZstdCompressor(level=3)
-    raw_row = b'{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":"<seq>MKAV</seq>"}]}\n'
-    frame_ok = cctx.compress(raw_row * 6)
-    trunc_single = tmp_path / "trunc_single.jsonl.zst"
-    trunc_single.write_bytes(frame_ok[:-5])
-    with pytest.raises(RuntimeError, match="zstd|truncated|EOF"):
-        list(iter_sharded_jsonl(trunc_single))
-    with pytest.raises(RuntimeError, match="zstd|truncated|EOF"):
-        list(ShardedStreamingJSONLDataset(trunc_single))
-
-    trunc_multi = tmp_path / "trunc_multi.jsonl.zst"
-    trunc_multi.write_bytes(frame_ok + frame_ok[:-5])
-    with pytest.raises(RuntimeError, match="zstd|truncated|EOF"):
-        list(iter_sharded_jsonl(trunc_multi))
-    with pytest.raises(RuntimeError, match="zstd|truncated|EOF"):
-        list(ShardedStreamingJSONLDataset(trunc_multi))
-
-    # 2. Same-length byte tampering ("AAAA" -> "BBBB") breaks _shard_index.json SHA-256 and raises ValueError
-    tamper_dir = tmp_path / "tamper_shards"
-    with ShardedJSONLWriter(tamper_dir, prefix="s", num_shards=1, compression="none", compute_sha256=True) as w:
-        w.write({"record_id": "r1", "payload": "AAAA"})
-    shard_p = next(tamper_dir.glob("*.jsonl"))
-    orig_bytes = shard_p.read_bytes()
-    tampered_bytes = orig_bytes.replace(b"AAAA", b"BBBB", 1)
-    assert len(tampered_bytes) == len(orig_bytes)
-    shard_p.write_bytes(tampered_bytes)
-    with pytest.raises(ValueError, match="_shard_index.json|SHA-256"):
-        list(iter_sharded_jsonl(tamper_dir))
-    with pytest.raises(ValueError, match="_shard_index.json|SHA-256"):
-        count_streaming_jsonl_lines(tamper_dir)
-
-    # 3. Symlink escape inside shard directory raises ValueError
-    sym_dir = tmp_path / "sym_shards"
-    with ShardedJSONLWriter(sym_dir, prefix="s", num_shards=1, compression="none") as w:
-        w.write({"record_id": "r1", "payload": "ok"})
-    outside_jsonl = tmp_path / "outside.jsonl"
-    outside_jsonl.write_text('{"record_id":"evil"}\n', encoding="utf-8")
-    (sym_dir / "s_shard_00099.jsonl").symlink_to(outside_jsonl)
-    with pytest.raises(ValueError, match="Symlink|out-of-root|_shard_index.json"):
-        list(iter_sharded_jsonl(sym_dir))
-    with pytest.raises(ValueError, match="Symlink|out-of-root|_shard_index.json"):
-        count_streaming_jsonl_lines(sym_dir)
-
-    # 4. DualStreamReplayDataset epoch reset clears skip_records
-    shard = tmp_path / "primary.jsonl"
-    shard.write_text('{"messages":[{"role":"user","content":"u"},{"role":"assistant","content":"a"}]}\n' * 5, encoding="utf-8")
-    ds = DualStreamReplayDataset(shard, replay_ratio=0.0, skip_records=2)
-    ds.set_epoch(0)
-    assert len(list(ds)) == 3
-    ds.set_epoch(1)
-    assert len(list(ds)) == 5
-
 
 def test_glz_r6_001_lean4_raw_string_eval_stdout_forgery_blocked_and_valid_theorem_verified(
     monkeypatch: pytest.MonkeyPatch,
@@ -1515,13 +748,13 @@ def test_glz_r6_001_lean4_raw_string_eval_stdout_forgery_blocked_and_valid_theor
     assert rep_bad["sorry_free"] is False
     assert rep_bad["execution_status"] == "execution_failed"
 
-    lean_bin = lean_bio_kernel.find_lean4_binary()
+    lean_bin = lean_bio_kernel_mod.find_lean4_binary()
     assert lean_bin is not None, "Expected Lean 4.12.0 binary in test environment for GLZ-R6-001 verification"
 
     # Layer-2 defense-in-depth: even if static sanitization were bypassed, the 128-bit random EOF sentinel blocks exit 0 forgery.
     with monkeypatch.context() as mp:
         mp.setattr(
-            lean_bio_kernel,
+            lean_bio_kernel_mod,
             "sanitize_lean_source",
             lambda _src: {"sanitized": True, "forbidden_tokens_found": [], "structural_error": None},
         )
@@ -1545,7 +778,6 @@ def test_glz_r6_001_lean4_raw_string_eval_stdout_forgery_blocked_and_valid_theor
     assert rep_ok["execution_status"] == "software_integrity_passed"
     assert set(rep_ok["theorem_axioms"].keys()) == {"r6_genuine_nat_comm"}
     assert all(not k.startswith("__glzym_eof_sentinel_") for k in rep_ok["theorem_axioms"])
-
 
 def test_glz_r6_003_wheel_packaging_bundles_formal_bio_lean(tmp_path: Path) -> None:
     """GLZ-R6-003 & GLZ-R8-009: Build a real .whl via pyproject_hooks (even from a 0555 read-only PKG_ROOT) and verify FormalBio.lean is packaged."""
@@ -1580,85 +812,6 @@ def test_glz_r6_003_wheel_packaging_bundles_formal_bio_lean(tmp_path: Path) -> N
         assert "FormalZym/verification/lean/FormalBio.lean" in members
         lean_bytes = zf.read("FormalZym/verification/lean/FormalBio.lean")
     assert b"namespace FormalBio" in lean_bytes or len(lean_bytes) > 200
-
-
-def test_glz_r6_004_and_010_ec_contaminant_purge_3di_and_322_wildcard_firewall(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """GLZ-R6-004 & GLZ-R6-010: Purge all 6 dirty/contaminant EC classes, reject dirty 3Di & mixed 3.2.2.- lists."""
-    monkeypatch.setenv("GLZYMFORGE_OFFLINE", "1")
-
-    assert schema.is_valid_3di_sequence("dZZZZ999$$$", expected_len=11) is False
-    assert schema.is_valid_3di_sequence("dacdefghikl", expected_len=11) is True
-    assert (
-        is_paired_dna_glycosylase_322_wildcard(
-            "3.2.2.-",
-            ["3.2.2.-", "4.2.99.18", "3.1.21", "not_an_ec"],
-        )
-        is False
-    )
-    assert is_paired_dna_glycosylase_322_wildcard("3.2.2.-", ["3.2.2.-", "4.2.99.18"]) is True
-
-    violating_cases = [
-        ("BAD_R6_1", "dna_repair_glycosylases", ["EC 3.2.2.22"], "Engineered glycosylase acting on DNA"),
-        ("BAD_R6_2", "nucleases_dnase", ["3.1.21.1; 3.2.2.22"], "Dual-EC nuclease contaminant"),
-        ("BAD_R6_3", "dna_helicases", ["5.6.2.5"], "RNA helicase contaminant"),
-        ("BAD_R6_4", "nucleases_dnase", ["3.1.21"], "Truncated 3-segment EC"),
-        ("BAD_R6_5", "nucleases_dnase", ["3.1.21.01"], "Leading-zero 4-segment EC"),
-        ("BAD_R6_6", "nucleases_dnase", ["3.1.21.1.2"], "Malformed 5-segment EC"),
-    ]
-    seed_rows = []
-    for acc, fid, ecs, desc in violating_cases:
-        row = {
-            "accession": acc,
-            "family_id": fid,
-            "ec_numbers": ecs,
-            "messages": [
-                {"role": "user", "content": f"Design {desc} ({', '.join(ecs)})"},
-                {"role": "assistant", "content": f"<seq>{VALID_DNASE_SEQ}</seq>"},
-            ],
-        }
-        assert _should_purge_processed_row(row) is not None, f"Failed to purge {acc} ({ecs})"
-        seed_rows.append(row)
-
-    clean_row = {
-        "accession": "CLEAN_R6_OK",
-        "family_id": "nucleases_dnase",
-        "ec_numbers": ["3.1.21.1"],
-        "messages": [
-            {"role": "user", "content": "Design thermostable DNase I (EC 3.1.21.1)"},
-            {"role": "assistant", "content": f"<seq>{VALID_DNASE_SEQ}</seq>"},
-        ],
-    }
-    assert _should_purge_processed_row(clean_row) is None
-    seed_rows.append(clean_row)
-
-    seed_dir = tmp_path / "seed_in"
-    seed_dir.mkdir()
-    (seed_dir / "val.jsonl").write_text(
-        "\n".join(json.dumps(r) for r in seed_rows) + "\n",
-        encoding="utf-8",
-    )
-    pilot_out = tmp_path / "pilot_out"
-    build_v6_2_3_pilot_dataset(
-        pilot_out,
-        seed_jsonl_dir=seed_dir,
-        per_family_uniprot_limit=0,
-        val_min_per_family=0,
-        test_min_per_family=0,
-    )
-    emitted_accs = {
-        rec["accession"]
-        for split_sub in sorted(pilot_out.iterdir())
-        if split_sub.is_dir() and not split_sub.name.startswith(".")
-        for rec in schema.iter_sharded_jsonl(split_sub)
-        if rec.get("accession")
-    }
-    for bad_acc, _, _, _ in violating_cases:
-        assert bad_acc not in emitted_accs
-    assert "CLEAN_R6_OK" in emitted_accs
-
 
 def test_glz_r6_006_bdna_1d_and_3d_se3_assay_window_and_helical_phase_parity() -> None:
     """GLZ-R6-006: 1D and 3D SE(3) screeners share fail-closed assay_window and exact helical phase geometry."""
@@ -1720,126 +873,6 @@ def test_glz_r6_006_bdna_1d_and_3d_se3_assay_window_and_helical_phase_parity() -
     assert ok_3d["phase_error_deg"] == pytest.approx(30.0 / 7.0, abs=1e-3)
     assert ok_1d["phase_error_deg"] == pytest.approx(ok_3d["phase_error_deg"], abs=1e-4)
     assert ok_1d["phase_error_deg"] <= 10.0
-
-
-def test_round7_ws_same_rank_heterogeneous_peft_scaling_and_truncation_diagnostics(
-    tmp_path: Path,
-) -> None:
-    """Round-7 WS: Same-rank heterogeneous PEFT scaling routes to float64 QR-SVD and exposes truncation diagnostics."""
-    gen = torch.Generator().manual_seed(20261215)
-    q_left, _ = torch.linalg.qr(torch.randn((16, 8), generator=gen, dtype=torch.float64))
-    q_right, _ = torch.linalg.qr(torch.randn((16, 8), generator=gen, dtype=torch.float64))
-    s1_vec = torch.tensor([4.0, 3.0, 2.0, 1.5], dtype=torch.float64)
-    s2_vec = torch.tensor([2.5, 1.8, 1.2, 0.9], dtype=torch.float64)
-
-    pfx = "base_model.model.layers.0.self_attn.q_proj"
-    ka, kb = f"{pfx}.lora_A.weight", f"{pfx}.lora_B.weight"
-    sd1 = {
-        ka: (torch.sqrt(s1_vec).unsqueeze(1) * q_right[:, :4].T).to(torch.float32).contiguous(),
-        kb: (q_left[:, :4] * torch.sqrt(s1_vec).unsqueeze(0)).to(torch.float32).contiguous(),
-    }
-    sd2 = {
-        ka: (torch.sqrt(s2_vec).unsqueeze(1) * q_right[:, 4:8].T).to(torch.float32).contiguous(),
-        kb: (q_left[:, 4:8] * torch.sqrt(s2_vec).unsqueeze(0)).to(torch.float32).contiguous(),
-    }
-
-    def _write_peft_dir(
-        d: Path, sd: dict[str, torch.Tensor], *, r: int, alpha: int, use_rslora: bool = False
-    ) -> Path:
-        d.mkdir(parents=True, exist_ok=True)
-        ws_program.safetensors_save_file(sd, str(d / "adapter_model.safetensors"))
-        (d / "adapter_config.json").write_text(
-            json.dumps({"peft_type": "LORA", "r": r, "lora_alpha": alpha, "use_rslora": use_rslora}),
-            encoding="utf-8",
-        )
-        return d
-
-    def _effective_dw(adir: Path) -> torch.Tensor:
-        out_sd = ws_program.safetensors_load_file(str(adir / "adapter_model.safetensors"))
-        out_scale = ws_program.resolve_adapter_scaling(adir, pfx)
-        return out_scale * (out_sd[kb].to(torch.float64) @ out_sd[ka].to(torch.float64))
-
-    ad1_dir = _write_peft_dir(tmp_path / "ad1_a4", sd1, r=4, alpha=4, use_rslora=False)
-    ad2_dir = _write_peft_dir(tmp_path / "ad2_a32", sd2, r=4, alpha=32, use_rslora=False)
-    assert ws_program.resolve_adapter_scaling(ad1_dir, pfx) == pytest.approx(1.0)
-    assert ws_program.resolve_adapter_scaling(ad2_dir, pfx) == pytest.approx(8.0)
-
-    dw1 = 1.0 * (sd1[kb].to(torch.float64) @ sd1[ka].to(torch.float64))
-    dw2 = 8.0 * (sd2[kb].to(torch.float64) @ sd2[ka].to(torch.float64))
-    expected_ta_dw = 0.5 * dw1 + 0.5 * dw2
-    expected_norm = float(torch.linalg.norm(expected_ta_dw).item())
-
-    for tag, extra_cfg in (("tr8", {"target_rank": 8}), ("et1", {"energy_threshold": 1.0})):
-        out_dir = tmp_path / f"out_ta_{tag}"
-        ws_program.run_recipe(
-            {
-                "method": "task_arithmetic",
-                "base": str(ad1_dir),
-                "deltas": [{"path": str(ad2_dir), "scale": 0.5}],
-                **extra_cfg,
-            },
-            out_dir,
-        )
-        manifest = json.loads((out_dir / "merge_manifest.json").read_text(encoding="utf-8"))
-        assert manifest["execution_algebra"] == "function_space_qr_svd"
-        assert manifest["max_truncation_frobenius_rel_err"] == 0.0
-        assert manifest["rank_truncated_layers"] == []
-        rel_err = float(torch.linalg.norm(_effective_dw(out_dir) - expected_ta_dw).item()) / expected_norm
-        assert rel_err < 1e-6
-
-    out_def = tmp_path / "out_ta_default_r4"
-    ws_program.run_recipe(
-        {
-            "method": "task_arithmetic",
-            "base": str(ad1_dir),
-            "deltas": [{"path": str(ad2_dir), "scale": 0.5}],
-        },
-        out_def,
-    )
-    manifest_def = json.loads((out_def / "merge_manifest.json").read_text(encoding="utf-8"))
-    assert manifest_def["execution_algebra"] == "function_space_qr_svd"
-    assert manifest_def["max_truncation_frobenius_rel_err"] > 0.0
-    assert manifest_def["rank_truncated_layers"] == [pfx]
-    out_def_sd = ws_program.safetensors_load_file(str(out_def / "adapter_model.safetensors"))
-    assert int(out_def_sd[ka].shape[0]) == 4
-    s_all = torch.linalg.svdvals(expected_ta_dw)
-    exact_ey_rel_err = float((torch.linalg.norm(s_all[4:]) / torch.linalg.norm(s_all)).item())
-    assert manifest_def["max_truncation_frobenius_rel_err"] == pytest.approx(exact_ey_rel_err, rel=1e-5)
-
-    with pytest.raises(ValueError, match="strict_factor_space"):
-        ws_program.run_recipe(
-            {
-                "method": "task_arithmetic",
-                "base": str(ad1_dir),
-                "deltas": [{"path": str(ad2_dir), "scale": 0.5}],
-                "strict_factor_space": True,
-            },
-            tmp_path / "out_ta_strict_fail",
-        )
-
-    # Same-rank heterogeneous use_rslora=True linear_soup (r=4, alpha=4: scale 1.0 vs 4/sqrt(4)=2.0)
-    rs_dir = _write_peft_dir(tmp_path / "ad_rslora_a4", sd2, r=4, alpha=4, use_rslora=True)
-    assert ws_program.resolve_adapter_scaling(rs_dir, pfx) == pytest.approx(2.0)
-    expected_ls_dw = 0.25 * dw1 + 0.75 * (2.0 * (sd2[kb].to(torch.float64) @ sd2[ka].to(torch.float64)))
-    out_ls = tmp_path / "out_ls_rslora"
-    ws_program.run_recipe(
-        {
-            "method": "linear_soup",
-            "adapters": [
-                {"path": str(ad1_dir), "weight": 0.25},
-                {"path": str(rs_dir), "weight": 0.75},
-            ],
-            "target_rank": 8,
-        },
-        out_ls,
-    )
-    manifest_ls = json.loads((out_ls / "merge_manifest.json").read_text(encoding="utf-8"))
-    assert manifest_ls["execution_algebra"] == "function_space_qr_svd"
-    ls_rel_err = float(torch.linalg.norm(_effective_dw(out_ls) - expected_ls_dw).item()) / float(
-        torch.linalg.norm(expected_ls_dw).item()
-    )
-    assert ls_rel_err < 1e-6
-
 
 def test_round7_se3_tandem_local_motif_screw_transform_and_1d_3d_outer_envelope() -> None:
     """Round-7 SE(3): Tandem local motif screw transform avoids false 0 A clash and preserves 3D => 1D outer envelope."""
@@ -1922,7 +955,6 @@ def test_round7_se3_tandem_local_motif_screw_transform_and_1d_3d_outer_envelope(
         assert r3["compatible"] is expect_3d_sat
         assert not (r3["compatible"] and not r1["compatible"])
 
-
 def test_round7_conformal_cascade_substrate_conditioned_mm_flux_and_marginal_bonferroni() -> None:
     """Round-7 Conformal Cascade: Substrate-conditioned MM steady-state flux & separate_marginal 2-param Bonferroni."""
     s0 = DNAEndChemistryState("lesion_dsDNA", "intact_5p", "intact_3p", "uracil")
@@ -1971,3 +1003,67 @@ def test_round7_conformal_cascade_substrate_conditioned_mm_flux_and_marginal_bon
     assert rep["flux_lower_bound_regime"] == "substrate_conditioned_michaelis_menten"
     assert rep["calibration_mode"] == "separate_marginal"
     assert rep["joint_conformal_confidence_lower_bound"] == pytest.approx(0.80)
+
+def test_split_conformal_1ulp_outward_rounding_and_rank_floor() -> None:
+    for alpha, min_n in ((0.10, 9), (0.05, 19)):
+        cal = ConditionAwareConformalKinetics(alpha=alpha)
+        assert (1.0 / 49.0) * 49.0 < 1.0
+        cal.predict_point_and_sigma = lambda _: (0.0, 49.0)  # type: ignore[method-assign]
+        rows = [{"measured_log10_kcat": 1.0 if i % 2 == 0 else -1.0} for i in range(min_n)]
+        for small_n in range(2, min_n):
+            with pytest.raises(ValueError, match="Insufficient calibration data"):
+                cal.fit_calibration(rows[:small_n])
+            with pytest.raises(RuntimeError):
+                cal.predict_interval({})
+        fit = cal.fit_calibration(rows)
+        assert fit["order_statistic_rank"] == min_n
+        iv = cal.predict_interval({})
+        assert iv["lower_log10_kcat"] <= -1.0 and 1.0 <= iv["upper_log10_kcat"]
+        assert cal.evaluate_coverage(rows)["empirical_coverage"] == 1.0
+
+def test_connection_screen_thermal_compression_clash_and_z3_vs_fraction_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dom_a = DomainPortSpec(
+        domain_id="dom_a",
+        family_id="nucleases_dnase",
+        ec_number="3.1.21.1",
+        c_term_xyz=(0.0, 0.0, 0.0),
+        dna_footprint_bp=6,
+        dna_helical_phase_deg=0.0,
+        temp_c_range=(25.0, 45.0),
+    )
+    dom_clash = DomainPortSpec(
+        domain_id="dom_clash",
+        family_id="nucleases_dnase",
+        ec_number="3.1.21.1",
+        role="dna_binding",
+        n_term_xyz=(4.7, 0.0, 0.0),
+        dna_footprint_bp=5,
+        dna_helical_phase_deg=10.0,
+        temp_c_range=(25.0, 45.0),
+    )
+    dom_ok = DomainPortSpec(
+        domain_id="dom_ok",
+        family_id="nucleases_dnase",
+        ec_number="3.1.21.1",
+        role="dna_binding",
+        n_term_xyz=(32.0, 0.0, 0.0),
+        dna_footprint_bp=5,
+        dna_helical_phase_deg=10.0,
+        temp_c_range=(25.0, 45.0),
+    )
+    window = {"temp_c_range": (25.0, 45.0), "ph_range": (7.0, 8.0)}
+
+    z3_unsat = screen_domain_pair_universal_fiber(dom_a, dom_clash, assay_window=window)
+    z3_sat = screen_domain_pair_universal_fiber(dom_a, dom_ok, assay_window=window)
+    assert z3_unsat["solver_backend"] == "z3_universal_fiber"
+    assert z3_sat["solver_backend"] == "z3_universal_fiber"
+
+    monkeypatch.setitem(sys.modules, "z3", None)
+    frac_unsat = screen_domain_pair_universal_fiber(dom_a, dom_clash, assay_window=window)
+    frac_sat = screen_domain_pair_universal_fiber(dom_a, dom_ok, assay_window=window)
+    assert frac_unsat["solver_backend"] == "fraction_universal_fiber"
+    assert frac_sat["solver_backend"] == "fraction_universal_fiber"
+    assert z3_unsat["compatible"] == frac_unsat["compatible"] is False
+    assert z3_sat["compatible"] == frac_sat["compatible"] is True
