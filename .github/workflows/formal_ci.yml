@@ -1,0 +1,32 @@
+name: FormalZym CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  formal-verification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[verify,dev]"
+      - name: Install official Lean 4.12.0 kernel
+        run: |
+          bash scripts/install_lean4_12_0.sh
+          echo "$HOME/.local/lean-4.12.0/bin" >> "$GITHUB_PATH"
+      - name: Verify FormalBio.lean & zero-sorryAx axiom footprint
+        run: |
+          lean --version
+          lean verification/lean/FormalBio.lean
+          python -W error::RuntimeWarning -c "from FormalZym.verification import verify_formal_bio_lean_kernel; r = verify_formal_bio_lean_kernel(); assert r['lean_kernel_verified'] is True and r['sorry_free'] is True, r"
+      - name: Run pytest suite
+        run: |
+          python -W error::RuntimeWarning -m pytest -v

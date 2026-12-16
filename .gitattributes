@@ -1,0 +1,8 @@
+# Preserve exact Git blob bytes for the SHA-256-pinned historical audit documents.
+/docs/manifests/historical_artifacts_audit.json -text
+/docs/manifests/SHA256SUMS.txt -text
+/docs/manifests/dataset_stats.json -text
+/docs/manifests/uniprot_counts.json -text
+/docs/manifests/pilot_SHA256SUMS.txt -text
+/docs/manifests/pilot_dataset_stats.json -text
+/docs/manifests/pilot_curriculum_manifest.json -text
