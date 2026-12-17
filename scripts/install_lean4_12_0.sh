@@ -23,6 +23,27 @@ check_bytes() {
   fi
 }
 
+lean_version_matches() {
+  local banner="$1" expected="$2"
+  local format='^Lean \(version ([0-9]+\.[0-9]+\.[0-9]+)(, [^()[:space:]][^()[:cntrl:]]*)?\)$'
+  # Match the complete version token, not a substring or platform metadata.
+  [[ "$banner" =~ $format && "${BASH_REMATCH[1]}" == "$expected" ]]
+}
+
+check_lean_version() {
+  local executable="$1" banner status=0
+  banner="$(LC_ALL=C "$executable" --version)" || status=$?
+  if (( status != 0 )); then
+    printf 'Pinned Lean version command failed with status %s (expected version %s).\n' "$status" "$LEAN_VERSION" >&2
+    return "$status"
+  fi
+  if ! lean_version_matches "$banner" "$LEAN_VERSION"; then
+    printf 'Pinned Lean executable did not report the exact version %s.\n' "$LEAN_VERSION" >&2
+    exit 1
+  fi
+  printf '%s\n' "$banner"
+}
+
 require_pin "${FORMALZYM_LEAN_SHA256:-}" FORMALZYM_LEAN_SHA256
 
 if [ -x "${INSTALL_PREFIX}/bin/lean" ]; then
@@ -35,8 +56,8 @@ if [ -x "${INSTALL_PREFIX}/bin/lean" ]; then
       exit 1
     fi
   done
-  "${INSTALL_PREFIX}/bin/lean" --version
-  printf '%s\n' 'Existing Lean prefix: pinned executable and library entry files present; version command succeeded. Library integrity and proof execution are not verified.' >&2
+  check_lean_version "${INSTALL_PREFIX}/bin/lean"
+  printf 'Existing Lean prefix: executable pin verified, library entry files present, and exact Lean version %s checked. Banner metadata is informational. Library integrity and proof execution are not verified.\n' "$LEAN_VERSION" >&2
   exit 0
 fi
 
@@ -89,4 +110,4 @@ PYEOF
 fi
 
 check_bytes "${INSTALL_PREFIX}/bin/lean" "$FORMALZYM_LEAN_SHA256"
-"${INSTALL_PREFIX}/bin/lean" --version
+check_lean_version "${INSTALL_PREFIX}/bin/lean"
