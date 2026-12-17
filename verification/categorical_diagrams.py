@@ -1198,6 +1198,8 @@ def tensor_interface_objects(
     """
     Monoidal product `(X_1 (x) X_2, D_{X_1} x D_{X_2})` with disjoint wire namespaces,
     preserving component canonical semantic families and conjointly verifying `invariant_fn`.
+    Distinct custom prefixes may still flatten to a shared wire name; such
+    a collision is rejected without constructing either renamed factor.
     """
     if not _has_declared_interface(obj_a) or not _has_declared_interface(obj_b):
         raise TypeError("unsupported_extended_interface: cannot omit component membership in a tensor.")
@@ -1205,6 +1207,12 @@ def tensor_interface_objects(
         raise ValueError("Tensor prefixes must be native strings.")
     if prefix_a == prefix_b:
         raise ValueError(f"Tensor prefixes must be distinct, got {prefix_a!r} == {prefix_b!r}.")
+    left_names = {f"{prefix_a}.{q.name}" for q in obj_a.quantities}
+    right_names = {f"{prefix_b}.{q.name}" for q in obj_b.quantities}
+    collisions = left_names & right_names
+    if collisions:
+        names = ", ".join(repr(name) for name in sorted(collisions))
+        raise ValueError(f"Tensor wire name collision across factors: {names}.")
     qs: List[QuantitySpec] = []
     for q in obj_a.quantities:
         qs.append(

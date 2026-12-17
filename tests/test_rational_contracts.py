@@ -1855,3 +1855,74 @@ def test_graph_entrypoints_validate_grid_parameters_before_early_exact_conclusio
             verify_diagram_commutativity(path, reference, tol=0, grid_points_per_dim=grid_points)
     extremum.assert_not_called()
     solver.assert_not_called()
+
+
+@pytest.mark.parametrize("reverse_factors", [False, True])
+@pytest.mark.parametrize("two_collisions", [False, True])
+def test_tensor_rejects_colliding_rendered_wires_explicitly(reverse_factors, two_collisions):
+    seen = []
+
+    def invariant(state):
+        seen.append(state)
+        return True
+
+    # The first wire collides across distinct native prefixes. Add a second
+    # conflict in reverse lexical order, and leave unique wires on both sides.
+    left_wires = ("arm.z", "arm.x", "u") if two_collisions else ("arm.z", "u")
+    right_wires = ("z", "x", "v") if two_collisions else ("z", "v")
+    left = TypedInterfaceObject("left", tuple(QuantitySpec(w, "1", 0, 2) for w in left_wires), invariant)
+    right = TypedInterfaceObject("right", tuple(QuantitySpec(w, "1", 0, 2) for w in right_wires), invariant)
+    factors = (right, left) if reverse_factors else (left, right)
+    prefixes = ("leg.arm", "leg") if reverse_factors else ("leg", "leg.arm")
+
+    with pytest.raises(ValueError, match="Tensor wire name collision across factors") as caught:
+        tensor_interface_objects(*factors, prefix_a=prefixes[0], prefix_b=prefixes[1])
+    diagnostic = str(caught.value)
+    assert "leg.arm.z" in diagnostic
+    if two_collisions:
+        assert diagnostic.index("leg.arm.x") < diagnostic.index("leg.arm.z")
+    assert seen == []
+    assert tuple(q.name for q in left.quantities) == left_wires
+    assert tuple(q.name for q in right.quantities) == right_wires
+
+
+def test_tensor_preserves_noncolliding_dotted_wires_and_factor_membership():
+    seen = []
+
+    def left_invariant(state):
+        seen.append(("left", state))
+        return state["arm.z"] < state["u"]
+
+    def right_invariant(state):
+        seen.append(("right", state))
+        return state["y"] > state["v"]
+
+    left = TypedInterfaceObject("left", (
+        QuantitySpec("arm.z", "a", 0, 2, quantity_family="left signal"),
+        QuantitySpec("u", "b", 0, 2, quantity_family="left auxiliary"),
+    ), left_invariant)
+    right = TypedInterfaceObject("right", (
+        QuantitySpec("y", "c", 0, 2, quantity_family="right signal"),
+        QuantitySpec("v", "d", 0, 2, quantity_family="right auxiliary"),
+    ), right_invariant)
+    product = tensor_interface_objects(left, right, prefix_a="leg", prefix_b="leg.arm")
+    assert [(q.name, q.unit, q.canonical_quantity_family) for q in product.quantities] == [
+        ("leg.arm.z", "a", "left_signal"), ("leg.u", "b", "left_auxiliary"),
+        ("leg.arm.y", "c", "right_signal"), ("leg.arm.v", "d", "right_auxiliary"),
+    ]
+    p = {"leg.arm.z": Fraction(1, 4), "leg.u": 1, "leg.arm.y": 2, "leg.arm.v": Fraction(1, 2)}
+    assert product.contains(p, tol=0)
+    assert seen == [("left", {"arm.z": Fraction(1, 4), "u": 1}),
+                    ("right", {"y": 2, "v": Fraction(1, 2)})]
+    assert not product.contains({**p, "leg.arm.y": 0}, tol=0)
+    assert not product.contains({key: value for key, value in p.items() if key != "leg.u"}, tol=0)
+
+
+def test_tensor_keeps_default_nested_names_and_values_distinct():
+    unit = _box(0, 1)
+    product = tensor_interface_objects(tensor_interface_objects(unit, unit), unit)
+    assert tuple(q.name for q in product.quantities) == ("L.L.x", "L.R.x", "R.x")
+    point = {"L.L.x": Fraction(1, 4), "L.R.x": Fraction(1, 2), "R.x": Fraction(3, 4)}
+    assert product.contains(point, tol=0)
+    assert identity_morphism(product)(point) == point
+    assert not product.contains({"L.L.x": point["L.L.x"], "R.x": point["R.x"]}, tol=0)
