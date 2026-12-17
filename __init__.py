@@ -1,8 +1,4 @@
-"""
-FormalZym - Formal Compositional Enzymology, Zero-sorryAx Lean 4.12.0 + Z3 5.5.0 Proof Kernel,
-Conformal Cascade Steady-State Kinetics, B-DNA SE(3)+WLC Helical Geometry, and Biophysical
-Verification Certificate Suite for DNA-Acting Enzymes.
-"""
+"""FormalZym: bounded-domain statements and mathematical verification utilities."""
 
 from __future__ import annotations
 

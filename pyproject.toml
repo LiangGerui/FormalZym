@@ -18,6 +18,9 @@ formal = [
 ]
 dev = [
     "pytest>=8.0",
+    "pip>=23.0",
+    "setuptools>=64",
+    "wheel>=0.40",
     "zstandard>=0.22.0",
 ]
 
@@ -38,5 +41,4 @@ packages = [
 ]
 
 [tool.pytest.ini_options]
-pythonpath = [".", ".."]
 testpaths = ["tests"]

@@ -1,12 +1,35 @@
-# What the diagram verifier report establishes
+# 图检查的数学含义
 
-The diagram command reports its verifier's outputs, not a proof of its executable numerical mappings. The JSON field `ber_universal_proof` is now `null`, with status `not_established`. The previous internal Boolean, when present, is reported separately as `ber_reported_verifier_flag`. A missing legacy flag no longer prevents reporting. On the reporting path, exit 0 indicates only that the report was emitted, including when an admissibility check reported failure. `--help` also exits 0 without a report. Neither the raw internal flag nor the exit status is proof. Consumers that require a Boolean proof field or reject extra JSON keys must update their schema. The admissibility fields remain internal verifier outcomes; the bending numerical result is based on model assumptions, not an empirical measurement.
+本接口返回 Python 字典，不提供可认证凭据、JSON 命令协议或报告 CLI。`execution_status` 说明计算是否完成，不能替代 `proof_scope`、`bounded_affine_domain_verified`、`equality_verified` 等限定字段。无法判定或运行失败均不能当作通过。所有报告的 `lean_kernel_verified` 和 `independently_scientifically_validated` 均为假。
 
-The symbolic checks use bounded-denominator rational representations. Even an exact result about the represented formula transfers to the executed mapping only if the representation is justified on the stated domain and all obligations are covered. A failed search for a violation is distinct from a confirmed proof that none exists. Finite samples say what happened at sampled points; missing samples do not support a universal conclusion.
+## 表示与执行
 
-Two abstract counterexamples:
+每条连续线取整数、`Fraction`、有限 Python `float` 或有理数字符串。整数和分数保持原值；浮点数以最短可回读十进制解释，**不是**精确存储的二进制分数。比如 `float(2**60)` 的该种十进制解释比整数 `2**60` 大 24。若意图使用其二进制精确值，先显式传 `Fraction(value)`。字符串采用 Python `Fraction` 可读的语法，十进制指数绝对值限 4096，仍受解释器整数文本长度限制。拒绝布尔数、NaN、非法无穷端点和表示后上下倒置的区间。仅允许下端点为负无穷或上端点为正无穷；这种无界盒不签发有界盒结论。
 
-- On `[0,1]`, the slope `2^-22` in `f(x) = 2^-22 x` becomes zero when limited to a rational denominator of 1,000,000. The represented function is zero, but `f(1) = 2^-22 > 10^-7`. That approximation cannot establish a `10^-7` bound for the original function.
-- The polynomial `g(x) = product(x - k/4, k=0..4)` is zero at each of the five grid points on `[0,1]`, yet `g(1/8) = 105/32768`. Those sampled equalities do not establish identity on the interval.
+所有比较和仿射计算（含常量、系数、端点与容差）使用同一有理模型，不作分母截断。`from_exact_affine` 复制并固定系数，计算结果为 `Fraction`。函数复合时将下一前缀逐个代入上一个终端式：若上一步为 $u=Ax+b$，下一步为 $v=Cu+d$，则保存 $v=(CA)x+Cb+d$。每个矩阵元和和式都在有理数中计算，因此逐层调用和代入模型在共同有定义处没有中间舍入误差。结构性恒等、复制和投影只转接原值，不改变传给回调的 Python 类型；其精确解释仍为相应单位线性式。这个约定逐条输出线成立：张量的混合输出中，直连线保留原值，计算线返回分数。复合时只有全程都在直连链上的线才能保留原始类型；恰好等于恒等式的计算表达式仍按有理数求值。任意回调不是这个模型的一部分。
 
-This correction changes reporting, not the verifier, its internal flags, its decisions, or model calculations. It does not establish that internal flags are suitable as acceptance criteria.
+接口按位置对齐。线签名为单位、种类和规范化的语义族，三者相等才匹配。这是标签相等，不做单位换算。状态键恰好等于声明的线名。`contains` 可作带容差的点比较；执行路径和连接授权按零容差。`check_domain_subset_of` 的第三个值表示是否为演绎判定，正容差的比较不能提供此标记。`compose_sequential` 的兼容参数 `inclusion_tol` 不放宽真实接缝。连续有界盒的演绎组合既检查前一输出盒包含于后一输入盒，也逐个保留前一程序、后一输入的接缝以及后一程序的全部前缀。即使延后保域检查，也不跳过接缝检查。张量保留两侧各自的前缀和联合终端：相同目标盒不代表相同义务。
+
+## 完整盒、网格与反例
+
+对非空有界闭盒 $B=\prod_i[l_i,u_i]$ 和每个仿射前缀的每条输出 $a_0+\sum_i a_ix_i$，最大值在正系数取上端点、负系数取下端点处达到；最小值反之。分数检查直接比较这些极值。Z3 使用实变量和精确有理常数，先要求 $l_i\le x_i\le u_i$ 的合取为 SAT，再针对每条输出分别加入 $f(x)<L$ 或 $f(x)>U$ 的析取，要求 UNSAT。若前提不可满足、任一查询 unknown，或结果矛盾，不允许改称网格通过。仅在后端未安装时，已独立完成的有理检查可以单独标记，不能当作满足实际 Z3 核验的要求。
+
+`verify_domain_admissibility` 的精确结论只覆盖非空、有限端点、无附加谓词、连续且已绑定为有理程序的盒，必须查看 `bounded_affine_domain_verified`。网格模式的 `admissible`、`verified` 只指采样处实际调用和严格输出检查通过，不证明域内处处成立。回调提供的仿射提示只能建议候选点，不能给回调授予演绎结论。连续网格坐标为 `Fraction`，离散坐标为字符串。最多抽取 256 个点，回调需接受对应表示，谓词应为不改写状态的确定性函数。网格没有可行点不证明原域为空。无界轴采样仅在有限片段内进行；若线性式在某方向无界，候选反例由足以严格越过所检端点的位移产生。
+
+外盒极值可能违反原输入谓词。只有原前提成立且复核到实际违规的点才能作为原域反例。报告中保留原生 `Fraction` 等类型以便按同一谓词重放；`*_exact` 精确串优先于便于阅读的数字字段。`candidate_bound` 指出触发选点的前缀、目标、输出线及外盒极值；`failed_prefix_index`、`failed_output_wire` 与 `failed_image` 表示实际遇到的首个失败位置和该处取值，可能不在同一条线上。前缀编号从 1 开始，回调的单次实际输出编号为 1，回调提示不是已执行前缀。外盒违规而无法确认原域违规时，不声称已反证原命题。
+
+### 谓词返回值
+
+附加谓词只依赖当前状态中各个显式键的标量值（包括合同允许的标量表示），不能依赖映射的对象身份、具体容器类型或后续修改。它必须返回 Python 的 `True` 或 `False`，不能用非零数值、NaN、无穷、字符串或其他对象代替布尔判定。合成张量时，两侧谓词分别判定后再合取；一侧明确拒绝不能掩盖另一侧已经收到合法坐标却给出了非法判定。
+
+普通 `False` 只排除该点。遇到非法判定，成员检查、网格生成、接口包含检查和直接求值会以 `ValueError` 中止，而不会忽略该点继续。保域和终端比较的报告入口如在其检查范围内遇到这种错误则返回失败，而不是成功标志；无论直接检查还是嵌套路径传出该异常，失败原因为 `invalid_predicate_result`。终端比较本身不审查两个输出域的谓词。
+
+## 输出差与独立保域
+
+这里观察的是每次回调**返回时**各键对应的标量，而不是缓冲区此后可能写入的值。公开求值在再次调用另一分量前固定每次结果的键值快照；终端比较也逐侧检查并保存输出，左侧缺键时不因右侧后来补写而通过。支持的值为不可变标量，不作任意嵌套容器的深复制。例：两个回调各自用同一个字典写入 0 和 1 时，张量结果为 (0, 1)，最大采样差为 1。阈值为 0 时不得判定通过，阈值为 1 时可以通过这一有限偏差检查，但不等于已证相等。
+
+`verify_diagram_commutativity` 在共同输入盒上对每个终端差式检查 $-\varepsilon \le f_i(x)-g_i(x)\le\varepsilon$。终端必须是映射且两个映射各自的显式键集合与声明严格相同，缺键的默认读值不算输出。这里只比较终端式的值，不作两路径实际保域证明。非零容差不是字面等式。`commutes` 依 `proof_scope` 表示偏差检验或采样通过；只有精确最大差为零时才有 `equality_verified`。`path_domains_verified` 始终为假，表示本接口不承担逐路径保域核验。两条路径输出相同不能证明任何一条的中间或终端合法；路径比较的精确反例只针对终端有理式。`verify_associativity_and_identity` 只比较给定实例，不签发一般范畴公理结论。
+
+- $2^{-22}$ 若被限制为分母至多一百万的近似分数，将变成零，而 $2^{-22}>10^{-7}$。
+- $\prod_{k=0}^4(x-k/4)$ 在五个网格点都为零，却在 $x=1/8$ 处取 $105/32768$。
+- $1/3$ 作为精确中间值满足 $3x-1=0$；若中途改用其最短浮点十进制，结果会变成 $-10^{-16}$。后者不属于绑定有理程序的执行语义。

@@ -6,27 +6,218 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   formal-verification:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # Linux x86-64 archive and extracted compiler approved in offline validation.
+      FORMALZYM_LEAN_ARCHIVE_SHA256: "2659fc3bfb3955c118e727346c4d894799c69cfbbc2238f6d625fd4f5ad2d929"
+      FORMALZYM_LEAN_SHA256: "b52e0a7b6a36c30281085d9b9db64c289e4368a2694b4185668e7d63822f43ac"
+      PIP_CONFIG_FILE: /dev/null
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Require Git with sparse checkout
+        run: |
+          set -euo pipefail
+          version=$(git --version)
+          [[ "$version" =~ ^git\ version\ ([0-9]+)\.([0-9]+)\. ]]
+          (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 25) ))
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 reviewed source
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          # Three preserved governance documents are not part of the runtime projection.
+          sparse-checkout: |
+            /*
+            !/.agents/audit/SCIENTIFIC_AUDIT.md
+            !/.agents/build/BUILD_AND_DEBUG.md
+            !/SCIENTIFIC_INTEGRITY.md
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 reviewed source
         with:
           python-version: "3.11"
-      - name: Install Python dependencies
+      - name: Verify checked-out revision and runtime projection
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
-      - name: Install official Lean 4.12.0 kernel
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -I -B - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path, PurePosixPath
+          import subprocess
+
+          omitted = {
+              ".agents/audit/SCIENTIFIC_AUDIT.md",
+              ".agents/build/BUILD_AND_DEBUG.md",
+              "SCIENTIFIC_INTEGRITY.md",
+          }
+          root = Path.cwd()
+          tracked = {}
+          for entry in subprocess.check_output(
+              ["git", "ls-tree", "-rz", "--full-tree", "HEAD"]
+          ).split(b"\0"):
+              if not entry:
+                  continue
+              metadata, filename = entry.split(b"\t", 1)
+              mode, kind, blob = metadata.decode("ascii").split(" ")
+              path = filename.decode("utf-8", errors="strict")
+              parts = PurePosixPath(path)
+              if (
+                  kind != "blob" or mode not in ("100644", "100755")
+                  or path in tracked or parts.is_absolute()
+                  or ".." in parts.parts or ".git" in parts.parts
+                  or parts.as_posix() != path
+              ):
+                  raise SystemExit(f"Unexpected tree entry: {path!r}")
+              tracked[path] = (mode, blob)
+          if not omitted <= tracked.keys():
+              raise SystemExit("Retained governance object set changed")
+          projected = tracked.keys() - omitted
+          observed = set()
+          for directory, subdirs, files in os.walk(root):
+              parent = Path(directory)
+              if parent == root and ".git" in subdirs:
+                  subdirs.remove(".git")
+              if any((parent / name).is_symlink() for name in subdirs):
+                  raise SystemExit("Unexpected directory symlink")
+              for name in files:
+                  target = parent / name
+                  rel = target.relative_to(root).as_posix()
+                  if rel not in projected or target.is_symlink() or not target.is_file():
+                      raise SystemExit(f"Unexpected checkout path: {rel!r}")
+                  expected_mode, expected_blob = tracked[rel]
+                  if bool(target.stat().st_mode & 0o100) != (expected_mode == "100755"):
+                      raise SystemExit(f"Checkout executable mode mismatch: {rel!r}")
+                  body = target.read_bytes()
+                  header = f"blob {len(body)}\0".encode("ascii")
+                  if hashlib.sha1(header + body, usedforsecurity=False).hexdigest() != expected_blob:
+                      raise SystemExit(f"Checkout bytes differ from the event commit: {rel!r}")
+                  observed.add(rel)
+          if observed != projected:
+              raise SystemExit("Required checkout paths missing")
+          print(f"Verified {len(observed)} runtime paths; 3 inert governance files were not checked out")
+          PY
+      - name: Acquire pinned wheels and install dependencies offline
         run: |
-          bash scripts/install_lean4_12_0.sh
-          echo "$HOME/.local/lean-4.12.0/bin" >> "$GITHUB_PATH"
-      - name: Verify FormalBio.lean & zero-sorryAx axiom footprint
+          set -euo pipefail
+          env="$RUNNER_TEMP/formal-venv"
+          wh="$RUNNER_TEMP/formal-wheelhouse"
+          lock="$GITHUB_WORKSPACE/.github/formal-ci-linux-x64-cp311.txt"
+          python -I -B -m venv "$env"
+          mkdir "$wh"
+          "$env/bin/python" -I -B -m pip --isolated --disable-pip-version-check download \
+            --index-url https://pypi.org/simple/ --no-deps --only-binary=:all: \
+            --require-hashes --dest "$wh" -r "$lock"
+          "$env/bin/python" -I -B - "$lock" "$wh" <<'PY'
+          import hashlib
+          import re
+          import stat
+          import sys
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+
+          lock_path, wheelhouse = map(Path, sys.argv[1:])
+          locks = [s.strip() for s in lock_path.read_text(encoding="utf-8").splitlines()
+                   if s.strip() and not s.lstrip().startswith("#")]
+          hashes = []
+          for pin in locks:
+              m = re.fullmatch(r"[A-Za-z0-9_-]+==[0-9.]+ --hash=sha256:([a-f0-9]{64})", pin)
+              if m is None:
+                  raise SystemExit("Invalid binary dependency pin")
+              hashes.append(m[1])
+          if not hashes or len(hashes) != len(set(hashes)):
+              raise SystemExit("Duplicated or missing wheel pins")
+          expected = set(hashes)
+          observed = set()
+          setuptools = "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"
+          shim = "2638ce9e2500e572a5e0de7faed6661eb569d1b696fcba07b0dd223da5f5d224"
+          for wheel in wheelhouse.iterdir():
+              if wheel.is_symlink() or not wheel.is_file() or wheel.suffix != ".whl":
+                  raise SystemExit("Unexpected wheelhouse path")
+              with wheel.open("rb") as f:
+                  digest = hashlib.file_digest(f, "sha256").hexdigest()
+              if digest not in expected or digest in observed:
+                  raise SystemExit("Unlisted or repeated wheel digest")
+              observed.add(digest)
+              with ZipFile(wheel) as z:
+                  seen = set()
+                  for info in z.infolist():
+                      p = PurePosixPath(info.filename)
+                      if (p.is_absolute() or ".." in p.parts or chr(92) in info.filename
+                              or info.filename in seen or stat.S_ISLNK(info.external_attr >> 16)):
+                          raise SystemExit("Unexpected archive member")
+                      seen.add(info.filename)
+                      if p.name in {"sitecustomize.py", "usercustomize.py"}:
+                          raise SystemExit("Unexpected Python startup member")
+                      if p.suffix == ".pth" and (
+                          digest != setuptools or info.filename != "distutils-precedence.pth"
+                          or hashlib.sha256(z.read(info)).hexdigest() != shim
+                      ):
+                          raise SystemExit("Unexpected Python startup hook")
+                  if digest == setuptools and "distutils-precedence.pth" not in seen:
+                      raise SystemExit("Vetted setuptools shim missing")
+          if observed != expected:
+              raise SystemExit("A pinned wheel was not acquired")
+          print(f"Verified {len(observed)} dependency archives")
+          PY
+          "$env/bin/python" -I -B -m pip --isolated --disable-pip-version-check install \
+            --no-index --no-deps --only-binary=:all: --require-hashes --find-links "$wh" -r "$lock"
+          "$env/bin/python" -I -B -m pip --isolated --disable-pip-version-check check
+          echo "$env/bin" >> "$GITHUB_PATH"
+      - name: Check pins and install Lean 4.12.0
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/formal-lean-4.12.0"
+          test ! -e "$prefix"
+          LEAN_INSTALL_PREFIX="$prefix" bash scripts/install_lean4_12_0.sh
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "GLZYMFORGE_LEAN_BIN=$prefix/bin/lean" >> "$GITHUB_ENV"
+      - name: Typecheck the fixed Lean proof assets
         run: |
           lean --version
           lean verification/lean/FormalBio.lean
-          python -W error::RuntimeWarning -c "from FormalZym.verification import verify_formal_bio_lean_kernel; r = verify_formal_bio_lean_kernel(); assert r['lean_kernel_verified'] is True and r['sorry_free'] is True, r"
+          lean verification/lean/ExactSplit.lean
+          lean verification/lean/TypedPaths.lean
+          lean verification/lean/RationalBounds.lean
+          lean verification/lean/GeometricRelaxation.lean
       - name: Run pytest suite
         run: |
-          python -W error::RuntimeWarning -m pytest -v
+          set -euo pipefail
+          report="$RUNNER_TEMP/formal-results.xml"
+          log="$RUNNER_TEMP/formal-results.txt"
+          python -I -B -W error -m pytest -W error -p no:cacheprovider -vv -ra \
+            --color=no --junitxml="$report" | tee "$log"
+          python -I -B - "$report" "$log" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suites = ET.parse(sys.argv[1])
+          cases = suites.findall(".//testcase")
+          log = Path(sys.argv[2]).read_text(encoding="utf-8")
+          collected = re.findall(r"(?m)^collecting \.\.\. collected (\d+) items?$", log)
+          passed = re.findall(r"(?m)^=+ (\d+) passed(?:, (\d+) subtests? passed)? in [0-9.]+s(?: \([0-9:]+\))? =+$", log)
+          if not cases or len(collected) != 1 or len(passed) != 1:
+              raise SystemExit("Missing collection or test results")
+          items = int(collected[0])
+          total = items + int(passed[0][1] or 0)
+          if items != int(passed[0][0]) or len(cases) not in (items, total):
+              raise SystemExit("Not every collected test passed")
+          if sum(case.get("name") == "test_lean4_fixed_assets_and_fail_closed_compilation" for case in cases) != 1:
+              raise SystemExit("Mandatory proof test missing or duplicated")
+          # A pytest version may include unittest subtests in the suite total,
+          # while emitting one testcase per collected top-level item.
+          suite, = suites.findall(".//testsuite")
+          if int(suite.attrib["tests"]) != total or any(int(suite.attrib[field]) for field in ("skipped", "errors", "failures")):
+              raise SystemExit("Incomplete formal verification suite")
+          if any(case.find(tag) is not None for case in cases for tag in ("skipped", "failure", "error")):
+              raise SystemExit("Skipped, failed, or unexecuted test")
+          print(f"Checked all {items} collected items without skips")
+          PY

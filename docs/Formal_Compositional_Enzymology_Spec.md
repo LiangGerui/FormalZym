@@ -1,138 +1,52 @@
-# FormalZym 形式化组合酶学专题技术规范（Formal Compositional Enzymology Specification）
+# 数学合同与证据边界
 
-> **科研完整性与执行状态边界声明**：本规范定义 `FormalZym` 的形式化组合酶学（Formal Compositional Enzymology）数学模型、定理证明义务与软件工程契约。一切执行状态报告严格服从 [`SCIENTIFIC_INTEGRITY.md`](../SCIENTIFIC_INTEGRITY.md) 的七态分类体系（`not_executed`、`simulated`、`execution_failed`、`exited_output_unparsed`、`computation_completed`、`software_integrity_passed`、`independently_scientifically_validated`）：
-> 1. `lean_kernel_verified: True` **仅且唯仅**在真实 `lean`（`Lean 4.12.0`）内核进程编译目标定理返回退出码 `0`，且解析 `#print axioms` 输出确认全部传递依赖公理满足 $\mathrm{Axioms}(\mathcal{T}) \subseteq \{\texttt{propext}, \texttt{Classical.choice}, \texttt{Quot.sound}\}$（零 `sorryAx`、零自定义未证 `axiom`）时签发；当运行环境未安装 `lean` 二进制时，必须如实输出 `lean_kernel_verified: False`（对应 `execution_status: "not_executed"`），严禁以 Python `Z3` 或 `fractions.Fraction` 核验结果冒充 Lean 内核证明。
-> 3. 水解型 AP 核酸内切酶 `APE1`（`EC 3.1.25.1`）与 `Endo IV`（`EC 3.1.21.2`）统一归属 Family 1 `nucleases_dnase`；单功能 DNA 糖基化酶（如 `UDG` `EC 3.2.2.27`）与双功能 DNA 糖基化酶/AP 裂合酶（`EC 4.2.99.18`，如 `NEIL1`--`3`、`Fpg`、`Endo III`、`Endo VIII`）归属 Family 7 `dna_repair_glycosylases`。
+这里列出**要核验的命题和执行合同**。定理声明、内核实际运行、传递公理检查、数值实现和独立验证不是同一个结论。五个文件中使用的结构不自动等同于任一外部模型。
 
-## 2. 支柱一：DNA $5'/3'$ 末端化学与链拓扑资源代数
+## 1. 有理不等式与有限列表
 
-### 2.1 资源状态四元组与分类前缀过滤签名
+`RationalBounds.Frac` 以整数分子和严格正整数分母表示有理数，不要求既约；大小用交叉乘积判断。对任意 $x,y,k,C,g$，若
+$$x<y,\quad x\ge0,\quad C\ge0,\quad k\le C,\quad x\le g,\quad x+g\le y,$$
+`ratio_bound` 的目标是 $kx/(y-x)\le C$。由 $x\le g\le y-x$，$kx\le Cx\le C(y-x)$；正分母保证方向不变。这些前提没有假定目标比值。例：$(x,y,k,C,g)=(1/2,5/4,2/3,3/4,3/4)$ 满足所有条件；只保留正差则 $x=2,y=3,k=2,C=1$ 给出 $4>1$。`sum_mono_of_pointwise` 通过空列表和逐项相加的归纳步得到任意等长、逐项有序有理列表的和有序；`sum_uniform_bound` 给出每项至多 $b$ 则总和至多 $n$ 份 $b$。允许负项，但若改成只约束部分项，不再保证总界，例如 $[-1/5,1/2]$ 的和为正。
 
-传统一维拓扑标签（如仅区分 `gapped_dsDNA` 与 `nicked_dsDNA`）无法捕获核酸切口处 $5'$ 与 $3'$ 末端的阻塞性化学修饰，从而可能放行生化上无法发生聚合延伸或磷酸二酯键连接反应的错误酶组合。`v1.0.0` 在 `verification/lean/FormalBio.lean`（`FormalBio.DNAState`）与 `verification/categorical_diagrams.py`（`DNAEndChemistryState(topology, end5, end3, lesion)`，合法枚举集合定义于 `verification/lean_bio_kernel.py`）中，将 DNA 局部反应位点的离散资源状态统一形式化为**四元组**（无独立缺口长度字段）：
+`FormalBio.conformal_cascade_steady_state_safe` 是另一个条件整数引理：阈值乘积已列为假设，仅证明正差、该假设本身和两个负项之和为负。它不代替上述一般有理推导。
 
-$$\mathcal{S}_{\mathrm{DNA}} = (\tau,\; e_{5'},\; e_{3'},\; \ell_{\mathrm{lesion}}) \in \mathrm{StrandTopology} \times \mathrm{End5Chem} \times \mathrm{End3Chem} \times \mathrm{LesionTag}$$
+## 2. 有界域与带类型路径
 
-其中四个分量与真实代码枚举标识符逐字符严格对应如下：
-- **链拓扑类** $\tau$（`topology` : `StrandTopology` / `VALID_STRAND_TOPOLOGIES`）：`intact_dsDNA` | `lesion_dsDNA` | `ap_site_dsDNA` | `nicked_dsDNA` | `gapped_dsDNA` | `ssDNA` | `r_loop` | `holliday_junction`；
-- **$5'$ 末端化学基团** $e_{5'}$（`end5` : `End5Chem` / `VALID_END5_CHEM`）：`intact_5p` | `po4_5p` | `oh_5p` | `drp_5p` | `adenylated_5p`（分别对应完整磷酸二酯骨架无 $5'$ 断口、可连接游离 $5'$-磷酸、去磷酸化 $5'$-羟基、APE1 水解切口遗留的阻塞性 $5'$-脱氧核糖磷酸以及连接酶腺苷酸化 $5'$-中间态）；
-- **$3'$ 末端化学基团** $e_{3'}$（`end3` : `End3Chem` / `VALID_END3_CHEM`）：`intact_3p` | `oh_3p` | `po4_3p` | `pua_3p`（分别对应完整磷酸二酯骨架无 $3'$ 断口、可延伸/可连接游离 $3'$-羟基、$\beta,\delta$-消除产生的阻塞性 $3'$-磷酸以及 $\beta$-消除产生的阻塞性 $3'$-磷酸-$\alpha,\beta$-不饱和醛）；
-- **碱基损伤与修饰标签** $\ell_{\mathrm{lesion}}$（`lesion` : `LesionTag` / `VALID_LESION_TAGS`）：`none` | `uracil` | `oxog8` | `abasic` | `methyl_c5` | `methyl_n6`。
+`FormalBio.BoundedBioMorphism` 的 `comp_maps_into` 使用每个映射的保域前提和接缝包含。`comp_assoc`、`id_comp`、`comp_id` 对该结构成立；张量、复制和丢弃有定义，但这里不声称完整对称幺半范畴相干性。
 
-每个催化步骤在 `FormalBio.lean` 中被编码为带严格自由能单步耗散约束（`deltaGCenti < 0`，以 $0.01\ \mathrm{kcal/mol}$ 整数为单位）的契约 `EnzymeStepContract(stepId, input, output, deltaGCenti, dissipative)`（在 Python 层对应 `ElementaryEnzymaticMorphism(name, substrate, product, ...)`）。有序酶级联的可复合性谓词 `composable`（`composableChainBool`）要求相邻两步满足四元组全分量精确相等 `a.output == b.input`；链式求值函数 `executeChain` 仅在当前状态等于 `step.input` 时推进至 `step.output`，一旦前置末端化学或拓扑失配立即返回 `none`。
+`TypedPaths` 的每条边有起点和终点。`walk_append_iff` 与 `run_append_iff` 将拼接路径的合法性等价为某个匹配中间点及两条合法子路径。空路径在同一端点合法；源点不匹配的边不能成功运行。`act_faithful` 和 `act_injective` 以给前缀追加原路径作忠实表示，可在空前缀恢复完整路径。`weight_append` 只在所给幺半群中保持组合；`Counterexample.collision` 表明逐边权值可区分不代表总权重能区分不同路径。本文件没有把离散路径等同于任意 Python 回调。
 
-### 2.2 单功能与双功能碱基切除修复（BER）四步通路机器验证
+## 3. 数值表示与误差
 
-记完整修复目标态为 `intactRepairedDNA = (intact_dsDNA, intact_5p, intact_3p, none)`。`FormalBio.lean` 与 `build_ber_end_chemistry_cascade_diagram` 对以下两条四步 BER 通路及三项非法跳步反例给出可判定机器证明（`by decide`）：
+有理仿射程序通过分数运算保持精确，线性极值、接缝和每一前缀的判断均使用同一表示。有限网格与演绎模式不可互换，详见[图检查的数学含义](Diagram_Proof_Scope.md)。
 
-1. **单功能糖基化酶 BER 通路（`monofunctionalBER = [UDG, APE1, PolB_dRP_Lyase_Pol, DNA_Ligase]`）**：
-   - `UDG`（`stepId = "UDG_EC_3.2.2.27"` / `UDG_Glycosylase_EC_3.2.2.27`，`EC 3.2.2.27`，Family 7 `dna_repair_glycosylases`，`deltaGCenti = -450` 即 $\Delta G = -4.5\ \mathrm{kcal/mol}$）：水解 N-糖苷键切除尿嘧啶损伤碱基生成无碱基 AP 位点，保持双链磷酸二酯骨架不断裂且 `lesion` 标记转为 `abasic`：
-     `(lesion_dsDNA, intact_5p, intact_3p, uracil) -> (ap_site_dsDNA, intact_5p, intact_3p, abasic)`
-   - `APE1`（`stepId = "APE1_AP_Endo_EC_3.1.25.1"` / `APE1_AP_Endonuclease_EC_3.1.25.1`，`EC 3.1.25.1`，**统一归属 Family 1 `nucleases_dnase`**，与 `Endo IV` `EC 3.1.21.2` 同属水解型 AP 核酸内切酶，`deltaGCenti = -500` 即 $\Delta G = -5.0\ \mathrm{kcal/mol}$）：在 AP 位点 $5'$ 侧水解磷酸二酯键，生成阻塞性 `drp_5p` 与催化延伸所需的 `oh_3p`（拓扑转为 `gapped_dsDNA`，`lesion` 清为 `none`）：
-     `(ap_site_dsDNA, intact_5p, intact_3p, abasic) -> (gapped_dsDNA, drp_5p, oh_3p, none)`
-   - `PolB_dRP_Lyase_Pol`（简称 `PolB`，`stepId = "PolB_dRP_Lyase_Pol_EC_2.7.7.7"` / `PolBeta_dRP_Lyase_Polymerase_EC_2.7.7.7`，DNA Polymerase $\beta$ `EC 2.7.7.7` + N 端 8-kDa dRP lyase 结构域 `EC 4.2.99.-`，Family 2 `dna_polymerases_rt`，`deltaGCenti = -750` 即 $\Delta G = -7.5\ \mathrm{kcal/mol}$）：以 `oh_3p` 为引物掺入单个 dNTP（`gapped_dsDNA -> nicked_dsDNA`），同时通过 8-kDa 结构域 Schiff 碱 $\beta$-消除切除 `drp_5p` 暴露可连接 `po4_5p`：
-     `(gapped_dsDNA, drp_5p, oh_3p, none) -> (nicked_dsDNA, po4_5p, oh_3p, none)`
-   - `DNA_Ligase`（`stepId = "DNA_Ligase_EC_6.5.1.1"`，`EC 6.5.1.1` / `6.5.1.2`，Family 3 `dna_ligases`，`deltaGCenti = -900` 即 $\Delta G = -9.0\ \mathrm{kcal/mol}$）：严格要求输入四元组精确等于 `(nicked_dsDNA, po4_5p, oh_3p, none)`，催化磷酸二酯键闭合还原 `intactRepairedDNA`：
-     `(nicked_dsDNA, po4_5p, oh_3p, none) -> (intact_dsDNA, intact_5p, intact_3p, none)`
-   - 对应 Lean 4 定理：`monofunctional_ber_composable`、`monofunctional_ber_restores_intact_dsDNA`、`monofunctional_ber_dissipative`（累计 `totalDeltaGCenti = -2600 < 0`）。
+标量和共形模块对 Python 浮点输入采用所存 binary64 值。`parse_finite_float` 的输出是一次舍入后的有限值或 `None`；非零下溢至零、超出有限范围、布尔量及无效数字分组不能冒充有效值。显式允许单位后缀只提取数字，不转换单位，也不提供对任意后缀文字的量纲验证。严格 JSON 要求 UTF-8、唯一键、整数按整数处理，小数不得转成无穷或从非零转成零。
 
-2. **双功能糖基化酶/AP 裂合酶 BER 通路（`bifunctionalBER = [NEIL1_Bifunctional_Lyase, APE1_3p_Phosphodiesterase, PolB_CleanGapFill, DNA_Ligase]`）**：
-   - `NEIL1_Bifunctional_Lyase`（简称 `NEIL1`，`stepId = "NEIL1_EndoIII_EC_3.2.2.-_4.2.99.18"` / `NEIL1_EndoIII_Bifunctional_EC_3.2.2.-_4.2.99.18`，`EC 3.2.2.-` + `EC 4.2.99.18`，Family 7 `dna_repair_glycosylases`，`deltaGCenti = -520` 即 $\Delta G = -5.2\ \mathrm{kcal/mol}$）：切除 8-氧代鸟嘌呤（`oxog8`）并经 $\beta$-消除裂解 AP 位点 $3'$ 侧骨架，产生携带游离 `po4_5p` 与阻塞性 `pua_3p` 的缺口状态（注：若在 $\beta,\delta$-消除产生阻塞性 `po4_3p` 的分支下，则需由 Family 8 `dna_kinases_phosphatases_deaminases` 的 `PNKP` `EC 3.1.3.32` $3'$-磷酸酶清理为 `oh_3p`）：
-     `(lesion_dsDNA, intact_5p, intact_3p, oxog8) -> (gapped_dsDNA, po4_5p, pua_3p, none)`
-   - `APE1_3p_Phosphodiesterase`（`stepId = "APE1_3p_PDE_EC_3.1.25.1"` / `APE1_3p_Phosphodiesterase_EC_3.1.25.1`，`EC 3.1.25.1`，Family 1 `nucleases_dnase`，`deltaGCenti = -380` 即 $\Delta G = -3.8\ \mathrm{kcal/mol}$）：发挥 $3'$-磷酸二酯酶活性切除阻塞性 `pua_3p`，恢复可延伸 `oh_3p`：
-     `(gapped_dsDNA, po4_5p, pua_3p, none) -> (gapped_dsDNA, po4_5p, oh_3p, none)`
-   - `PolB_CleanGapFill`（`stepId = "PolB_CleanGapFill_EC_2.7.7.7"` / `PolBeta_CleanGapFill_EC_2.7.7.7`，`EC 2.7.7.7`，Family 2 `dna_polymerases_rt`，`deltaGCenti = -680` 即 $\Delta G = -6.8\ \mathrm{kcal/mol}$）：在已具备 `po4_5p` 与 `oh_3p` 的干净缺口上完成单核苷酸填补：
-     `(gapped_dsDNA, po4_5p, oh_3p, none) -> (nicked_dsDNA, po4_5p, oh_3p, none)`
-   - `DNA_Ligase`（`EC 6.5.1.1` / `6.5.1.2`，Family 3 `dna_ligases`，`deltaGCenti = -900` 即 $\Delta G = -9.0\ \mathrm{kcal/mol}$）：将 `(nicked_dsDNA, po4_5p, oh_3p, none)` 闭合为 `(intact_dsDNA, intact_5p, intact_3p, none)`。
-   - 对应 Lean 4 定理：`bifunctional_ber_composable`、`bifunctional_ber_restores_intact_dsDNA`、`bifunctional_ber_dissipative`（累计 `totalDeltaGCenti = -2480 < 0`）。
+`strict_json_loads` 对字节类输入严格按 UTF-8 解码，原生 `str` 也不能含字面代理码点（即使两个相邻）。这不同于 JSON 中合法的高低代理转义对，后者解为单个 Unicode 标量。解码后所有键与字符串值均拒绝未配对的代理码点。真正的 Unicode 标量可直接写入；键按解码结果查重，不作额外归一化。
 
-3. **形式化拒绝非法末端跳步（Machine-Rejected Illegal Skips）**：
-   - **未清理 `drp_5p` 跳步**（定理 `illegal_ber_skip_polb_not_composable`：`¬ composable [UDG, APE1, DNA_Ligase]`）：`APE1` 输出 `(gapped_dsDNA, drp_5p, oh_3p, none)`，因 `topology`（`gapped_dsDNA != nicked_dsDNA`）与 $5'$ 端化学基团（`drp_5p != po4_5p`）均不满足 `DNA_Ligase.input`，在 `Lean 4.12.0`（`FormalBio.lean`）与 Python `verify_dna_end_chemistry_cascade` 中被构造性判定为不可复合。
-   - **未清理 `pua_3p` 跳步与 dRP 裂合酶错配**（定理 `illegal_ber_skip_ape1_3p_cleaning_not_composable`：`¬ composable [NEIL1_Bifunctional_Lyase, PolB_CleanGapFill]`，以及 `illegal_ber_neil1_into_drp_polb_not_composable`：`¬ composable [NEIL1_Bifunctional_Lyase, PolB_dRP_Lyase_Pol]`）：`NEIL1_Bifunctional_Lyase` 输出 `(gapped_dsDNA, po4_5p, pua_3p, none)`，因 $3'$ 端阻塞性 `pua_3p != oh_3p`（且对 `PolB_dRP_Lyase_Pol` 同时存在 `po4_5p != drp_5p`），跳过 `APE1_3p_Phosphodiesterase` 清理直接复合聚合酶或连接酶被内核形式化拒绝。
+一对解析标量在 $0\le d<L,\;T>0,\;p>0$ 时令 $x=d/L$，给出
+$$E(d)=\frac{RTL}{p}\,x^2\left(\frac{1}{4(1-x)}+\frac12\right),\qquad
+F(d)=\frac{RT}{p}\left(x+\frac{x(2-x)}{4(1-x)^2}\right).$$
+对实函数用链式法则有 $E'(d)=F(d)$；这并不声称离散浮点值的差商恒等。以 Å 为长度、K 为温度，常数 $R$ 的单位为 kcal mol⁻¹ K⁻¹，故 $E$ 单位为 kcal mol⁻¹，$F$ 单位为 kcal mol⁻¹ Å⁻¹。实现用已表示常量与参数的精确有理式，末端舍入一次。$d=0$ 给出零；$d=L$、不可表示的结果和非零下溢至零均拒绝。不由这些标量推出任何操作性或实证结论。
 
+## 4. 球到盒的单向松弛
 
----
+`GeometricRelaxation.ball_subset_box` 对任意有限整数列表 $p$ 与 $r\ge0$，从 $\sum_i p_i^2\le r^2$ 推出每个 $-r\le p_i\le r$。任意维度的原点是见证，零维也包括在内。$[3,4,0]$ 在半径 5 的边界；$[4,4]$ 严格位于盒内，但 $32>25$。`prove_on_ball_from_box` 和 `no_ball_witness_of_no_box_witness` 明确蕴含方向。对一组有理点与半径，`check_ball_box_relaxation` 按最小公倍数取共同正分母 $D$；原不等式分别乘 $D^2$ 和 $D$ 即得形式化文件的两类整数判断。单点核对不是普遍定理的执行证书。
 
-## 3. 支柱二：共形动力学区间包络函子与瞬态中间体稳态浓度上界合成定理
+`check_ball_halfspace` 对 $c\cdot x\le u$ 使用闭坐标盒。因每项平方非负，上述包含对实数也由同一数学理由成立。盒上最大值为 $r\sum_i|c_i|$；Z3 分别检查盒前提可满足性和加入 $c\cdot x>u$ 的结果。UNSAT 的是**后者**时才排除盒内反例，不能反向由 SAT 推出球内有反例。若发现原点或坐标轴上的点满足球约束且确实违反上界，才报 `refuted`；否则报 `inconclusive`。以 $c=(1,1),r=5$ 为例：$u=10$ 的盒上界足够；$u=8$ 时该松弛无法判定；$u=4$ 则 $(5,0)$ 是原集合见证。求解器 unknown、前提矛盾或不一致时失败关闭，不作通过标记。`verdict` 是数学判断，`execution_status` 是程序状态。
 
-### 3.1 单酶共形动力学区间包络函子
+## 5. 分裂共形的秩与区间
 
-设 $m$ 步酶级联反应共享非空生理缓冲窗口 $W = [\mathrm{pH}_{\mathrm{lo}}, \mathrm{pH}_{\mathrm{hi}}] \times [T_{\mathrm{lo}}, T_{\mathrm{hi}}] \times [I_{\mathrm{lo}}, I_{\mathrm{hi}}]$（由范畴余幺半群复制态射 $\Delta_W : W \to W^{\otimes m}$ 分发至各步）。对第 $k \in \{1, \dots, m\}$ 步候选酶，在满足标定集与测试集可交换性及有限样本量下界 $n_k \ge \lceil (1 - \alpha_k)/\alpha_k \rceil$（精确分位秩 $r_k = \lceil (n_k + 1)(1 - \alpha_k) \rceil \le n_k$，严禁端点向内舍入）的前提下，`ConditionAwareConformalKinetics` 输出边际覆盖率至少为 $1 - \alpha_k$ 的有界正有理数动力学包络 $\mathcal{E}_k$：
+`ExactSplit.rank` 对自然数 $0<p<q$ 取一基秩 $k=\lceil(n+1)(1-p/q)\rceil$，`finite_rank_iff` 给出 $k\le n$ 当且仅当 $n\ge\lceil q/p\rceil-1$；`lookupRank` 不夹紧到末项。列表取值的次序由调用者负责。`inside_of_widen` 和 `inside_of_larger_radius` 分别给出向外扩张与扩大半径的确定性包含关系。例：$\alpha=1/10$ 时 $n=9$ 正好可取，$n=8$ 则秩为 9，不能截到第 8 项。
 
-$$0 < V_{\max,k}^{\text{lo}} \le V_{\max,k} \le V_{\max,k}^{\text{hi}}, \qquad 0 < K_{M,k}^{\text{lo}} \le K_{M,k} \le K_{M,k}^{\text{hi}}, \qquad \Delta G_k^{\text{lo}} \le \Delta G_k \le \Delta G_k^{\text{hi}}$$
+`Conformal` 额外要求 $n\ge2$。参数 $\alpha$ 的浮点输入按最短回读十进制解释；分数、十进制对象和数字文本取其精确值，还须能表示为严格介于 0 和 1 之间的有限浮点参数。`alpha_fraction` 给出实际使用的精确秩参数。公开 `alpha` 是浮点展示值，赋值按构造时的同一规则解释。精确语义发生改变会使原拟合失效，即使展示值未改变；希望保留高精度参数时请使用原精确值，而不要将展示值当作等价的精确参数写回。测量、中心、正的 `min_sigma` 和尺度按一次舍入得到的 binary64 表示计算，`effective_sigma` 报告实际尺度。内置评分取记录中心 `basal`，缺失时用 `log10`，再缺失则用 1；尺度取 `std`（缺失时为 0.25）与所给尺度下限之大者。调用者必须自行检查字段含义及缺失值策略。
 
-### 3.2 多步级联稳态通量、热力学单调耗散与瞬态中间体稳态浓度上界定理
+校准分数 $|y-\mu|/\sigma$ 与第 $k$ 个顺序统计量用有理数计算。`q_hat` 是向上舍入的展示值；区间用精确分位量乘尺度，在 $\mu\pm q_\text{exact}\sigma$ 处只作必要的向外舍入，若越过有限表示范围则拒绝。经验命中率、端点宽度、MAE 与覆盖偏差先算精确分数再显示，RMSE 对精确均方误差的平方根按最邻近、平局取偶舍入。完整拟合报告构造后才能发布拟合状态；本次拟合失败不保留可用于预测的旧状态。预测前检查已记录的设置、分位量以及可调用对象的身份（绑定方法还检查函数与实例）。该检查不能检测同一函数的闭包、对象内部状态或外部依赖发生的行为变化；使用者负责保持它们固定或重新拟合。自定义评分只给数值与经验结果，不给名义覆盖率。
 
-考虑不可逆 Michaelis-Menten 串联酶级联 $S_0 \xrightarrow{E_1} I_1 \xrightarrow{E_2} \cdots \xrightarrow{E_{m-1}} I_{m-1} \xrightarrow{E_m} P$，单步速率方程为 $v_k([X]) = \frac{V_{\max,k}[X]}{K_{M,k} + [X]}$。在共同缓冲窗口 $W$ 内的非平衡稳态（$\frac{\mathrm{d}[I_k]}{\mathrm{d}t} = 0$）下，各步反应通量相等：$J = v_1([S]_0) = v_{k+1}([I_k]^*)$（$\forall k \in \{1, \dots, m-1\}$）。
+若校准和新样本可交换，评分规则预先固定且尺度为正，对并列分数作可交换的随机打破后，新样本秩在 $1,\dots,n+1$ 上均匀；秩不大于 $k$ 足以使它落入闭区间，所以边际覆盖至少 $k/(n+1)\ge1-\alpha$。实际闭区间保留并列、向外舍入不缩小集合。此推理要求同一规则适用且所需数值可表示；不能对因失败被筛掉后的子集自动主张覆盖。不证明交换性、条件覆盖或任一群组保证，亦非 Lean 已形式化的概率陈述。
 
-**定理（共形级联稳态合成定理，`Lean 4.12.0` `omega` 精确有理通分算术 + `Z3 5.5.0`）**：若在包络乘积 $\prod_{k=1}^{m} \mathcal{E}_k$ 上满足以下三组精确有理不等式：
-1. **下游清除容量严格占优条件**：对所有 $k \in \{1, \dots, m-1\}$，$V_{\max,k+1}^{\text{lo}} > V_{\max,k}^{\text{hi}}$；
-2. **瞬态毒性中间体容量门禁**：对所有 $k \in \{1, \dots, m-1\}$ 及给定临界容许浓度阈值 $I_{\text{crit},k} > 0$，
-   $$K_{M,k+1}^{\text{hi}} V_{\max,k}^{\text{hi}} \le I_{\text{crit},k}\left(V_{\max,k+1}^{\text{lo}} - V_{\max,k}^{\text{hi}}\right)$$
-3. **热力学自由能单调耗散条件**：$\sum_{k=1}^{m} \Delta G_k^{\text{hi}} < 0$（且各步上界满足热力学方向约束）；
+## 6. 保留可复查证据
 
-则在联合覆盖概率 $\mathbb{P}\left(\bigcap_{k=1}^{m} \mathcal{E}_k\right) \ge 1 - \sum_{k=1}^{m} \alpha_k$ 下，对任意正底物浓度 $[S]_0 > 0$，稳态解同时满足：
+`find_lean4_binary` 仅发现路径候选，不核实版本、内容、来源或可运行性。真正核验需要独立信任的工具、固定输入和实际调用记录。`verification/lean/*.lean` 在 Git 属性中禁用自动文本换行转换；仍须逐字节复核检出文件和 wheel 资源，不能在验证前重写换行来凑足摘要。
 
-1. **稳态通量正下界（Steady-State Flux Lower Bound）**：
-   $$J = v_1([S]_0) \ge \frac{V_{\max,1}^{\text{lo}} [S]_0}{K_{M,1}^{\text{hi}} + [S]_0} > 0$$
-2. **吉布斯自由能单调耗散（Monotone Gibbs Free-Energy Dissipation）**：
-   $$\sum_{k=1}^{m} \Delta G_k \le \sum_{k=1}^{m} \Delta G_k^{\text{hi}} < 0$$
-3. **瞬态反应中间体稳态浓度上界（Steady-State Transient Intermediate Concentration Upper Bound）**：
-   由 $J = \frac{V_{\max,k+1}[I_k]^*}{K_{M,k+1} + [I_k]^*}$ 解出 $[I_k]^* = \frac{K_{M,k+1} J}{V_{\max,k+1} - J}$；由于 $0 < J = v_1([S]_0) < V_{\max,1} \le \cdots \le V_{\max,k}^{\text{hi}} < V_{\max,k+1}^{\text{lo}} \le V_{\max,k+1}$ 且 $\frac{K_{M,k+1} J}{V_{\max,k+1} - J}$ 关于 $K_{M,k+1}$、$J$ 单调递增、关于 $V_{\max,k+1}$ 单调递减，必有：
-   $$[I_k]^* \le \frac{K_{M,k+1}^{\text{hi}} V_{\max,k}^{\text{hi}}}{V_{\max,k+1}^{\text{lo}} - V_{\max,k}^{\text{hi}}} \le I_{\text{crit},k}$$
-
-**机器证明编码机制**：将所有有理端点按公分母通分为正整数后，分式不等式在不引入任何浮点舍入误差的前提下等价化归为无除法整数线性/双线性算术命题，由 `Lean 4.12.0` 的 `omega` / 线性算术策略与 `Z3 5.5.0` 精确判定。该定理在 BER 多酶工程中用于严格限制细胞毒性单链切口与 `drp_5p`（$5'$-dRP）瞬态中间体的稳态堆积，并在双范式管线 Stage 1 中全面替代旧版未经实测标定的线性弯曲-Eyring 近似公式（`build_allosteric_dna_bending_coupling_diagram`）。
-
----
-
-## 4. 支柱三：B-DNA 三维螺旋李群 $SE(3)$ 纤维拉回与 Marko-Siggia WLC 熵弹性自由能预筛
-
-### 4.1 B-DNA 圆柱螺旋运动学、残差沟槽旋转角与双螺旋轴横向弦净空
-
-多结构域嵌合酶（如上游催化域 $A$ 与下游沟槽夹持域 $B$ 通过柔性肽段连接）共结合同一双链 B-DNA 底物时，两个结构域之间的真实三维连接距离不仅取决于各自的碱基足迹 $f_A$ 与间隔碱基数 $\Delta b$，还受 B-DNA 双螺旋绕轴旋转、轴向平移以及上下游局部基序标架自身本征沟槽结合相位的耦合几何约束。
-
-在标准 B-DNA 几何参数（每圈 $10.5\ \mathrm{bp} = \frac{21}{2}\ \mathrm{bp}$，轴向升距 $3.4\ \mathrm{\AA/bp}$，单碱基对螺旋扭转角 $\frac{360^\circ}{10.5} = \frac{240^\circ}{7}$）下，沿螺旋中心轴跨越 $n_{\mathrm{step}} = f_A + \Delta b$ 个碱基对时，与 `verification/connection_screen_z3.py`（`_signed_helical_phase_error_q` 与 `_se3_transform_local_bdna_port`）精确一致的特殊欧氏李群 $SE(3) = SO(3) \ltimes \mathbb{R}^3$ 螺旋轴向位移 $\Delta z$ 及折叠至 $[-180^\circ, 180^\circ)$ 的残差沟槽相位旋转角 $\Delta\theta$ 为：
-
-$$\Delta z = 3.4(f_A + \Delta b)\text{ \AA}, \qquad \Delta\theta = \operatorname{wrap}_{[-180^\circ,\,180^\circ)}\!\left(\frac{240^\circ}{7}(f_A + \Delta b) - (\phi_B - \phi_A)\right)$$
-
-其中 $\phi_A, \phi_B$（`dna_helical_phase_deg`）分别为上、下游局部 B-DNA 结合基序标架的本征沟槽相位角（当 $\phi_A = \phi_B = 0^\circ$ 时，$\Delta\theta$ 退化为几何螺旋总扭转角在 $[-180^\circ, 180^\circ)$ 上的对称折叠值）：
-
-$$g(f_A + \Delta b) = \begin{pmatrix} R_z(\Delta\theta) & \mathbf{t}(\Delta z) \\ \mathbf{0}^\top & 1 \end{pmatrix} \in SE(3), \qquad R_z(\Delta\theta) = \begin{pmatrix} \cos\Delta\theta & -\sin\Delta\theta & 0 \\ \sin\Delta\theta & \cos\Delta\theta & 0 \\ 0 & 0 & 1 \end{pmatrix}, \qquad \mathbf{t}(\Delta z) = \begin{pmatrix} 0 \\ 0 \\ \Delta z \end{pmatrix}$$
-
-设结构域 $A$ 在自身局部 B-DNA 结合基序标架（`"local_bdna_motif"`）下的 C 端锚点坐标为 $\mathbf{p}_{A,\text{C}} \in \mathbb{R}^3$，结构域 $B$ 在自身局部 B-DNA 结合基序标架下的 N 端锚点坐标为 $\mathbf{p}_{B,\text{N}} \in \mathbb{R}^3$。通过 $g(f_A + \Delta b)$ 将下游锚点拉回至上游实验室参考系，得到三维拉回锚点与端到端欧氏跨度：
-
-$$\tilde{\mathbf{p}}_{B,\text{N}}(\Delta b) = R_z(\Delta\theta)\,\mathbf{p}_{B,\text{N}} + \mathbf{t}(\Delta z), \qquad d(\Delta b) = \left\|\tilde{\mathbf{p}}_{B,\text{N}}(\Delta b) - \mathbf{p}_{A,\text{C}}\right\|_2$$
-
-同时，为防止直线连接弦直接横穿 B-DNA 双螺旋主体造成蛋白连接肽与双链核酸骨架的重原子立体贯穿，`connection_screen_z3.py`（`_min_chord_transverse_axis_distance`，默认阈值 `min_helix_axis_clearance_a = 8.5` Å）显式校核三维连接弦在横向 $xy$ 平面（记 $\mathbf{p}_{A,\text{C},\perp}, \tilde{\mathbf{p}}_{B,\text{N},\perp}(\Delta b) \in \mathbb{R}^2$ 为横向投影，$r_{\mathrm{DNA,clr}} = 8.5\text{ \AA}$，$\Delta_{\mathrm{th}}$ 为温度窗口最坏热漂移裕度）上到 B-DNA 螺旋中心轴（$z$ 轴）的最小径向排斥净空：
-
-$$r_{\perp,\min}^{\mathrm{chord}}(\Delta b) = \min_{u \in [0, 1]} \left\| (1 - u)\,\mathbf{p}_{A,\text{C},\perp} + u\,\tilde{\mathbf{p}}_{B,\text{N},\perp}(\Delta b) \right\|_2 \ge r_{\mathrm{DNA,clr}} + \Delta_{\mathrm{th}}$$
-
-### 4.2 Marko-Siggia 蠕虫状链（WLC）熵弹性自由能精确解析积分
-
-对含 $L_{\mathrm{link}}$ 个氨基酸残基的柔性连接肽（轮廓长度 $L_c = l_0 L_{\mathrm{link}}$，$l_0 \approx 3.6\text{--}3.8\ \mathrm{\AA/aa}$，持久长度 $l_p$，绝对温度 $T$），令无量纲伸展比 $x = d / L_c \in [0, 1)$。Marko-Siggia 蠕虫状链力-伸展本构关系为：
-
-$$F_{\text{WLC}}(x) = \frac{k_B T}{l_p}\left[\frac{1}{4(1-x)^2} - \frac{1}{4} + x\right]$$
-
-将 $F_{\text{WLC}}(s / L_c)$ 关于伸展坐标 $s \in [0, d]$（换元 $u = s / L_c \in [0, x]$，$\mathrm{d}s = L_c\,\mathrm{d}u$）执行精确解析积分，得到连接肽跨越三维拉回距离 $d$ 所需克服的构象熵弹性自由能代价：
-
-$$\Delta G_{\text{WLC}}(d, L_c) = L_c \int_0^x \frac{k_B T}{l_p}\left[\frac{1}{4(1-u)^2} - \frac{1}{4} + u\right]\mathrm{d}u = \frac{k_B T L_c}{l_p}\left[\frac{x^2}{4(1-x)} + \frac{x^2}{2}\right]$$
-
-`evaluate_se3_bdna_helical_pullback` 在离散候选网格 $(L_{\mathrm{link}}, \Delta b)$ 上联合检验：
-1. 不可伸展轮廓上界 $x = d_{\mathrm{eff}}(\Delta b) / L_c \le x_{\max} < 1$ 与最小防碰撞间距下界 $d_{\min}(\Delta b) \ge d_{\mathrm{clr}}$；
-2. 螺旋轴横向弦径向排斥净空 $r_{\perp,\min}^{\mathrm{chord}}(\Delta b) \ge r_{\mathrm{DNA,clr}} + \Delta_{\mathrm{th}}$（`min_helix_axis_clearance_a = 8.5` Å）与沟槽残差相位对齐容差 $|\Delta\theta| \le \theta_{\mathrm{tol}}$；
-3. 熵弹性自由能上界 $\Delta G_{\text{WLC}}(d_{\mathrm{eff}}(\Delta b), L_c) \le \Delta G_{\text{WLC},\max}$（抑制因连接肽过度紧绷抵消结合自由能的嵌合构型）。
-
-**证明与物理边界**：该算子提供刚体锚点 $SE(3)$ 螺旋几何与连续介质高分子统计力学层面的三维必要条件预筛，不能替代下游全原子蛋白-DNA 共折叠与活性口袋催化三联体/金属配位几何重排。
-
----
-
-## 5. `Lean 4.12.0` 内核公理审计与七态科研完整性契约
-
-为杜绝任何将启发式近似、未解析输出或跳过证明包装为“机器形式化已验证”的学术失真，`v1.0.0` 强制执行以下核验协议：
-
-1. **真实内核退出码与公理白名单双重门禁**：
-   - `verification/lean_bio_kernel.py` 调用外部 `lean`（`Lean 4.12.0`）二进制对 `verification/lean/FormalBio.lean`（或动态生成的定理义务文件）执行类型检查，并对每个目标定理追加 `#print axioms <theorem_name>`；
-   - **唯当**子进程返回退出码 `0`，且解析出的全部依赖公理集合满足：
-     $$\mathrm{Axioms}(\mathcal{T}) \subseteq \{\texttt{propext}, \texttt{Classical.choice}, \texttt{Quot.sound}\}$$
-     （严禁出现 `sorryAx`、`Lean.ofReduceBool` 未审计外延或任何用户自定义 `axiom`）时，允许置 `lean_kernel_verified = True`。
-2. **无 `lean` 二进制时的诚实降级**：
-   - 若宿主机或容器环境未安装 `lean` 二进制，`verification/lean_bio_kernel.py` 必须返回 `execution_status = "not_executed"` 与 `lean_kernel_verified = False`；此时 Python `Z3 5.5.0`（依赖下界 `z3-solver>=4.13.0`）与 `fractions.Fraction` 路径可独立报告其有理算术/SMT 判定结果，但绝不可将 `lean_kernel_verified` 置为 `True`。
+固定清单：`FormalBio` 6、`ExactSplit` 19、`TypedPaths` 23、`RationalBounds` 14、`GeometricRelaxation` 10，共 72 条公开定理。`TypedPaths` 另有两条私有辅助证明；公开定理的传递依赖检查与另行追加私有名称的副本检查须分开。逐条只允许 `propext`、`Classical.choice`、`Quot.sound`。直接源、随机末尾标记副本及其输出不能混称同一字节。缺失、额外、重复、乱序、未解析、异常退出和非预期诊断不得当作成功。完整步骤见 [README](../README.md)，未建立的对应见[开放义务](Proof_Roadmap_and_Open_Obligations.md)。

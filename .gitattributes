@@ -6,3 +6,4 @@
 /docs/manifests/pilot_SHA256SUMS.txt -text
 /docs/manifests/pilot_dataset_stats.json -text
 /docs/manifests/pilot_curriculum_manifest.json -text
+/verification/lean/*.lean -text

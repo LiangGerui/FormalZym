@@ -1,42 +1,38 @@
 # FormalZym
 
-**Pure Formal Compositional Theory: Zero-`sorryAx` Lean 4.12.0 + Z3 5.5.0 Proof Kernel, Bounded-Domain Symmetric Monoidal Categories, Discrete State-Transition Algebra, Split-Conformal Steady-State Rational Inequalities, and Cylindrical $SE(3)$ + Marko-Siggia WLC Geometric Envelopes.**
+一组相互独立的数学证明和数值核验工具。它们回答的问题不同：Lean 检查所写命题；Z3 检查有理系数的线性约束；Python 精确计算仿射有理式并对必要的浮点输出定向舍入。任何一项都不替代另一项，也不构成实证验证。
 
-`FormalZym` 是纯粹的应用数学与形式化定理证明库：**零**蛋白质序列生成或拼接、**零**三维 PDB 结构打分、**零**生成重采样回跳闭环，运行时仅依赖 Python 标准库、`z3-solver>=4.13.0` 与外部 `Lean 4.12.0` 定理证明内核。
+## 入口
 
-## 1. 目录结构
+| 要做什么 | 读取或调用 |
+|---|---|
+| 查看形式化陈述 | `verification/lean/` 中的 `FormalBio`、`TypedPaths`、`RationalBounds`、`GeometricRelaxation` 和 `ExactSplit` |
+| 检查类型、拼接与每个仿射前缀 | `verification/categorical_diagrams.py` 中的 `CategoricalLawMorphism.from_exact_affine`、`verify_domain_admissibility` |
+| 检查球与坐标盒，判断一个线性上界 | `verification/geometric_relaxation.py` 的 `check_ball_box_relaxation`、`check_ball_halfspace` |
+| 计算分裂共形分位秩和外舍端点 | `verification/conformal_kinetics.py` 的 `Conformal` |
+| 计算一对解析标量 | `verification/connection_screen_z3.py` 的能量和力函数。文件名是兼容名称，这两个函数不调用 Z3。 |
+| 核对输入表示 | `core/enzymology.py` 的有限数值、JSON 解析；`verification/lean_bio_kernel.py` 的有理数转换。后者中的文本筛查不是 Lean 解析器或执行许可。 |
 
-```text
-FormalZym/
-├── .agents/
-│   ├── build/BUILD_AND_DEBUG.md                  # A 组纯数学形式化工程与 Lean 4/Z3 定理证明规范
-│   └── audit/SCIENTIFIC_AUDIT.md                 # B 组零上下文独立数学证明、公理安全与保真桥审计规范
-├── core/
-│   └── enzymology.py                             # 抽象离散状态四元组分类表与 EC 前缀集合谓词（无氨基酸序列/3Di/PDB 代码）
-├── verification/
-│   ├── lean/FormalBio.lean                       # 零外部依赖的纯 Lean 4.12.0 核心定理库
-│   ├── lean_bio_kernel.py                        # 防御纵深静态净化器、作用域精确 theorem 审计、128-bit EOF 哨兵、#print axioms 白名单校验与证明生成器
-│   ├── categorical_diagrams.py                   # 有界域对称幺半群复制-丢弃范畴、精确有理仿射盒包含证明、离散状态链与共形稳态有理包络合成
-│   ├── conformal_kinetics.py                     # 有限样本分裂共形精确有理分位秩与 IEEE-754 向外有向舍入区间标定器
-│   └── connection_screen_z3.py                   # Z3 + Fraction 一维有理区间外包络、三维圆柱螺旋 SE(3) 坐标拉回、线段到轴最小净空与 Marko-Siggia WLC 解析积分
-├── docs/
-│   ├── Formal_Compositional_Enzymology_Spec.md   # 四大纯数学形式化模块规范
-│   ├── Diagram_Proof_Scope.md                    # 有界分母有理表示与有限网格采样 vs. 全称证明边界声明
-│   └── Proof_Roadmap_and_Open_Obligations.md     # 六项核心数学验证与 Lean 4 定理证明路线图（FP-01 .. FP-06）
-├── scripts/
-│   └── install_lean4_12_0.sh                     # 官方 Lean 4.12.0 内核安装脚本
-├── SCIENTIFIC_INTEGRITY.md                       # 七态执行分类体系与零 sorryAx 公理审计宪章
-└── tests/                                        # 纯数学形式化内核、范畴交换图、共形分位秩、SE(3)+WLC 与独立打包测试集
-```
+[数学合同](docs/Formal_Compositional_Enzymology_Spec.md) 列出命题、假设和反例。[图检查的边界](docs/Diagram_Proof_Scope.md) 解释精确结果、有限点检查和松弛后无法判定的区别。[开放义务](docs/Proof_Roadmap_and_Open_Obligations.md) 区分书面推导与尚需独立取得的证据。
 
-## 2. 快速安装与真实内核验证
+## 本地核对
+
+从单独、受信的环境开始。使用 Python ≥3.10 和能创建带 pip 的虚拟环境的系统，提前从可信来源准备项目依赖及 `dev` 依赖。构建后端及 wheel 须已安装，不能从本目录执行的 editable 导入推断安装包可用。把 `GLZYMFORGE_LEAN_BIN` 设为独立核实过的 Lean 4.12.0 **直接可执行文件**的绝对路径（兼容的环境变量名），把 `FORMALZYM_LEAN_SHA256` 设为事先独立取得的对应小写 SHA-256。不能对尚未信任的下载先取摘要再拿同一个摘要作认证。
+
+在已准备好依赖、仅含本项目的隔离检出副本根目录中执行：
 
 ```bash
-pip install -e ".[dev]"
-bash scripts/install_lean4_12_0.sh
-export PATH="$HOME/.local/lean-4.12.0/bin:$PATH"
-
-lean verification/lean/FormalBio.lean
-python3 -W error::RuntimeWarning -c "from FormalZym.verification import verify_formal_bio_lean_kernel; print(verify_formal_bio_lean_kernel())"
-python3 -W error::RuntimeWarning -m pytest -v
+set -eu
+: "${GLZYMFORGE_LEAN_BIN:?trusted direct binary required}"
+: "${FORMALZYM_LEAN_SHA256:?independent digest required}"
+printf '%s  %s\n' "$FORMALZYM_LEAN_SHA256" "$GLZYMFORGE_LEAN_BIN" | sha256sum --strict --check
+"$GLZYMFORGE_LEAN_BIN" --version
+for src in verification/lean/{FormalBio,ExactSplit,TypedPaths,RationalBounds,GeometricRelaxation}.lean; do
+  "$GLZYMFORGE_LEAN_BIN" "$src"
+done
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -I -B -W error -m pytest -W error -p no:cacheprovider -v -ra
 ```
+
+以上命令使用 Bash 和 GNU sha256sum；直接编译与严格解析是两组核验。测试固定五份源文件的字节和 72 条公开定理清单，检查每条传递公理和独立副本的末尾标记。测试还在新环境从本地 wheel 无依赖安装、检查包内代码和证明文件。**完整依赖核验另做**：在新构建副本使用 `pip wheel --no-index --no-deps --no-build-isolation`，将生成的 wheel 与核过摘要的兼容 `z3-solver>=4.13.0` wheel 装入另一全新环境，执行 `pip check`，从工作树外空目录用 `python -I -B` 核对模块来源、资源字节、真实求解器版本及查询。保留全部退出码、标准流、测试数和跳过数。测试失败或跳过不能视为完成。
+
+仓内安装脚本是另一个有联网副作用的入口，并非上述离线步骤。Linux 安装除可执行文件摘要外，新下载还要求事先提供对应架构归档的 `FORMALZYM_LEAN_ARCHIVE_SHA256`。托管流程保持原有 PR 与主分支事件，显式检出事件提交。其运行投影只排除三份不参与运行的治理 Markdown（两份审核预设和科学完整性说明）；受保护文件仍保存在 Git 树中，README、全部代码、测试及证明均保留。托管验证使用事先核对过的 Linux x86-64 Lean 归档及可执行文件摘要，并以哈希锁定的二进制 Python 依赖，下载后从本地轮包目录安装。归档官方元数据没有独立发布者摘要；锁定值约束实际使用的字节，并不是远端托管流程已执行、发布者独立认证或生产环境已通过的声明。
