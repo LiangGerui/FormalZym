@@ -1,12 +1,13 @@
-# FormalZym 形式化证明完善路线图与待证义务清单（Pure Mathematical Proof Roadmap）
+# 开放数学与验证义务
 
-本文档定义 `LiangGerui/FormalZym` 纯数学形式化库（零蛋白质序列生成、零三维 PDB 打分、零生成回跳闭环，仅含 Python 标准库 + `z3-solver>=4.13.0` + `Lean 4.12.0`）的六项核心数学验证与机器定理证明目标（`FP-01` 至 `FP-06`）。
+[数学合同](Formal_Compositional_Enzymology_Spec.md) 给出精确命题、前提、见证与反例。下列边界不可因一组回归测试通过而消失：
 
-| 编号 | 数学与形式化完善方向 | 目标模块 | 机器可核验验收标准 |
-| :---: | :--- | :--- | :--- |
-| **FP-01** | 串联 Michaelis-Menten 稳态通量与中间体有理分式单调上界全称演绎定理 | `verification/lean/FormalBio.lean`, `verification/lean_bio_kernel.py`, `verification/categorical_diagrams.py` | 在 `FormalBio.lean` 中对任意满足包络序关系 $0 < V_{\max,k}^{\text{lo}} \le V_{\max,k} \le V_{\max,k}^{\text{hi}} < V_{\max,k+1}^{\text{lo}} \le V_{\max,k+1}$ 与 $0 < K_{M,k+1} \le K_{M,k+1}^{\text{hi}}$ 的通分有理数及任意长度 $m$ 的级联列表，全称演绎证明稳态通量正下界、有理分式 $\frac{K_M J}{V_{\max} - J}$ 的单调上界不等式 $[I_k]^* \le \frac{K_{M,k+1}^{\text{hi}} V_{\max,k}^{\text{hi}}}{V_{\max,k+1}^{\text{lo}} - V_{\max,k}^{\text{hi}}} \le I_{\text{crit},k}$、累加自由能耗散及联合布尔不等式覆盖率下界，替代仅对预代入常量做 `omega` 检验 |
-| **FP-02** | 离散有限状态转移代数完备性与有界域范畴嵌入元定理 | `verification/lean/FormalBio.lean`, `core/enzymology.py`, `verification/categorical_diagrams.py` | 在 `FormalBio.lean` 中完善离散四元组状态转移代数契约（补齐 `po4_3p -> oh_3p`、`oh_5p -> po4_5p`、`adenylated_5p` 等标准状态转移及不可复合反例），并机器证明结构元定理：`composable steps ↔ ∃ out, executeChain steps head.input = some out`、列表拼接函子性 `executeChain (xs ++ ys)`、`totalDeltaGCenti (xs ++ ys)` 可加性及向 `BoundedBioMorphism` 的忠实嵌入 |
-| **FP-03** | 浮点几何/超越函数到精确有理数与 Lean 整数义务的向外有理区间保真桥 | `verification/lean_bio_kernel.py`, `verification/connection_screen_z3.py`, `verification/conformal_kinetics.py` | 消除进入 `Fraction` / Z3 / Lean 4 前由 IEEE-754 浮点近似或舍入钳位引入的保真度缺口（包括 `delta_g` 缩放取整、圆柱 $SE(3)$ 旋转三角函数、欧氏距离与线段到中心轴最小距离开方、Marko-Siggia WLC 有理分式 $\frac{x^2(3-2x)}{4(1-x)}$ 求值）：建立精确有理算术、平方距离代数等价形式或经证明的向外有理多项式上下界，确保 Lean/Z3 证出的离散不等式严格蕴含连续数学不等式 |
-| **FP-04** | 三维圆柱螺旋可行集向一维三角不等式外包络的松弛包含定理与 Z3 非空前提检验 | `verification/lean/FormalBio.lean`, `verification/connection_screen_z3.py`, `verification/categorical_diagrams.py` | 严格检验并在 Lean 4 中证明 `3D SE(3)+WLC 几何可行 => 1D 有理三角不等式外包络可行` 的数学松弛包含关系（若存在参数边界反例则从几何第一性原理对齐不等式定义）；对所有 Z3 反证查询强制验证前提可满足性（non-vacuity `sat` witness），防止矛盾前提产生空真证明，并确保 `unknown`/超时失败闭合且与 `Fraction` 路径严格等价 |
-| **FP-05** | 有限样本分裂共形分位秩整数等价与向外舍入覆盖率单调保持定理 | `verification/lean/FormalBio.lean`, `verification/conformal_kinetics.py` | 在 `FormalBio.lean` 中机器证明有限样本分位秩整数等价定理 $\lceil (n + 1)(1 - \alpha) \rceil \le n \iff n \ge \lceil (1 - \alpha)/\alpha \rceil$（有理 $\alpha = p/q \in (0, 1)$）及向外区间扩张 $[L', U'] \supseteq [L, U]$ 的覆盖事件单调包含定理，并与 `ConditionAwareConformalKinetics` 边界测试逐一对齐 |
-| **FP-06** | `Lean 4.12.0` 内核反作弊安全加固、真实 `Lean 4.12.0 + Z3` 全覆盖与独立打包核验 | `verification/lean_bio_kernel.py`, `scripts/install_lean4_12_0.sh`, `tests/`, `pyproject.toml` | 在安装真实 `Lean 4.12.0` 与 `z3-solver` 的环境中验证所有静态与动态生成的 Lean 4 定理退出码为 `0`、128-bit 密码学 EOF 哨兵匹配、`#print axioms` 严格属于 `{"propext", "Classical.choice", "Quot.sound"}`（零 `sorryAx`），通过全部词法/命名空间/标准输出伪造对抗测试、死代码清理以及仓库目录外独立 wheel 安装与 `python3 -W error::RuntimeWarning -m pytest` 零警告测试 |
+- **形式化范围。** 有界映射的保域、两边恒等和结合不涵盖全部张量、对称、复制、丢弃的相干律。离散路径的忠实表示也不是所有 Python 回调的忠实嵌入。
+- **数值和形式化的对应。** 绑定仿射构造用有理算术消除中间浮点舍入；其余任意回调仍只能按实际检查范围表述。球到盒的整数包含命题、清分母的数学推导和 Python 运行时不是同一证据。分裂共形的秩和扩张命题不自动证明 Python 校准器或概率假设。解析函数的实导数等式也不证明任意浮点有限差分的精度。
+- **运行证据。** 每个冻结内容都需另行取得 Lean 4.12.0 直接检查、逐定理传递公理、终止标记副本、Z3 非空前提及否定式查询、严格 pytest、源树外独立 wheel 安装与实际依赖检查。源内测试的无依赖导入只能检查打包和懒加载，不能替代带 Z3 的安装后运行。未见到相应原始记录时只能记作未验证。
+- **信任边界。** 固定文件指纹约束送检字节，调用方提供的摘要约束可执行文件。它们不自动保证编译器依赖、运行主机、审阅者身份、发布者认证、托管配置或实时流程状态。随机末尾标记用于发现遗漏，并不对抗一个已不受信任的执行环境。代码不能自行授予这类信任。
+- **证据语义。** 数学 API 的错误可以通过异常或带失败标记的报告返回。严格测试将二进制缺失、超时、输出缺失、意外公理和不完整安装视为失败，不把跳过当作通过。测试退出码不是软件包对外签发的证明凭据。尚无可认证的运行时证明 CLI。外部记录要按 `SCIENTIFIC_INTEGRITY.md` 单独区分未执行、执行失败、未解析和已完成，任何纯软件结果都不能冒充实证。
+
+## 书面秩推导（对应独立 Lean 的算术范围）
+
+令 $n$ 为正整数，$0 < \alpha < 1$，且 $r=\lceil(n+1)(1-\alpha)\rceil$。因为 $n$ 为整数，$r\le n$ 当且仅当 $(n+1)(1-\alpha)\le n$，即 $(n+1)\alpha\ge 1$。除以正数 $\alpha$ 后得到 $n\ge (1-\alpha)/\alpha$，等价于 $n\ge\lceil(1-\alpha)/\alpha\rceil$。程序的 $n\ge 2$ 是额外的实现约束。若 $L'\le L\le U\le U'$，则 $[L,U]\subseteq[L',U']$。这些是书面数学结论，不是对浮点评分、拟合状态或覆盖数据的自动证明。

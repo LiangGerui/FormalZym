@@ -1,289 +1,485 @@
-#!/usr/bin/env python3
-"""
-conformal_kinetics.py - Finite-Sample Split-Conformal Order-Statistic Quantile Calibrator
-with Exact Rational Rank Arithmetic and Directed Outward IEEE-754 Rounding (FormalZym).
-
-Calibrates finite-sample Split Conformal Prediction intervals `[lower, upper]` via exact
-rational order-statistic rank `ceil((n + 1) * (1 - alpha))` (`fractions.Fraction`) and
-directed outward IEEE-754 floating-point endpoint rounding (`math.nextafter`), strictly
-rejecting sample sizes where `rank > n` (`n < ceil((1 - alpha) / alpha)`) rather than
-silently truncating nominal marginal coverage `1 - alpha`.
-"""
-
+"""Finite-sample split-conformal scalar calibration with exact rank arithmetic."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from fractions import Fraction
 import math
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+import struct
+from sys import float_info
+from types import MethodType
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from FormalZym.core.enzymology import _finite_scalar_fraction, parse_finite_float
+
+
+_MAX_FLOAT_EXACT = Fraction(float_info.max)
+_MAX_FLOAT_BITS = struct.unpack(">Q", struct.pack(">d", float_info.max))[0]
 
 
 def _require_finite_float(name: str, value: Any) -> float:
-    """Reject booleans, None, non-numeric strings/objects, and NaN/Inf values."""
-    if isinstance(value, bool) or value is None:
-        raise ValueError(f"{name} must be a finite real number, got {value!r}.")
+    result = parse_finite_float(value)
+    if result is None:
+        raise ValueError(f"{name} must be finite and may not underflow to zero.")
+    return result
+
+
+def _explicit_record_keys(record: Mapping[str, Any]) -> Tuple[str, ...]:
+    if not isinstance(record, Mapping):
+        raise TypeError("record must be a Mapping.")
+    keys = tuple(key for key in record)
+    if any(type(key) is not str for key in keys) or len(keys) != len(set(keys)):
+        raise ValueError("record keys must be unique native strings.")
+    return keys
+
+
+def _record_value(record: Mapping[str, Any], key: str) -> Any:
     try:
-        val = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must be a finite real number, got {value!r}.") from exc
-    if not math.isfinite(val):
-        raise ValueError(f"{name} must be finite (not NaN/Inf), got {value!r}.")
-    return val
+        return record[key]
+    except KeyError as exc:
+        raise ValueError(f"Cannot read explicitly listed record field {key!r}.") from exc
 
 
-def _try_finite_float(value: Any) -> Optional[float]:
-    """Return finite float value or None if `value` is boolean, non-numeric, NaN, or Inf."""
-    if isinstance(value, bool) or value is None:
-        return None
+def _snapshot_record(record: Mapping[str, Any]) -> Dict[str, Any]:
+    return {key: _record_value(record, key) for key in _explicit_record_keys(record)}
+
+
+def _observed_record(record: Mapping[str, Any]) -> Tuple[Dict[str, Any], float]:
+    keys = _explicit_record_keys(record)
+    if "measured" not in keys:
+        raise KeyError("measured")
+    raw = _record_value(record, "measured")
+    measured = _require_finite_float("measured", raw)
+    # Keep the original scalar in the scorer's dictionary. Its parsed value
+    # is held separately and the input mapping is not queried for it again.
+    snapshot = {key: raw if key == "measured" else _record_value(record, key) for key in keys}
+    return snapshot, measured
+
+
+def _observe_batch(
+    records: Sequence[Mapping[str, Any]], count: int, size_error: str,
+) -> List[Tuple[Dict[str, Any], float]]:
+    observed = []
+    for record in records:
+        if len(observed) == count:
+            raise ValueError(size_error)
+        observed.append(_observed_record(record))
+    if len(observed) != count or len(records) != count:
+        raise ValueError(size_error)
+    return observed
+
+
+@dataclass(frozen=True)
+class _AlphaSetting:
+    display: float
+    exact: Fraction
+
+
+def _parse_alpha(value: Any) -> _AlphaSetting:
+    represented = _finite_scalar_fraction(value)
+    if represented is None:
+        raise ValueError("alpha must be finite and may not underflow to zero.")
+    shown = float(represented)
+    exact = Fraction(str(shown)) if isinstance(value, float) else represented
+    if not (0 < exact < 1 and 0.0 < shown < 1.0):
+        raise ValueError("Conformal miscoverage alpha must be in (0, 1).")
+    return _AlphaSetting(shown, exact)
+
+
+@dataclass(frozen=True)
+class _MinSigmaSetting:
+    value: float
+
+
+def _parse_min_sigma(value: Any) -> _MinSigmaSetting:
+    normalized = _require_finite_float("min_sigma", value)
+    if normalized <= 0.0:
+        raise ValueError("min_sigma must be > 0.")
+    return _MinSigmaSetting(normalized)
+
+
+def _fraction_text(name: str, value: Fraction) -> str:
     try:
-        val = float(value)
-    except (TypeError, ValueError):
-        return None
-    return val if math.isfinite(val) else None
+        return str(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} cannot be rendered as an exact fraction.") from exc
 
 
-class ConditionAwareConformalKinetics:
+def _finite_metric(name: str, value: Fraction) -> float:
+    if abs(value) > _MAX_FLOAT_EXACT:
+        raise ValueError(f"{name} exceeds the finite float range.")
+    result = float(value)
+    if value and result == 0.0:
+        raise ValueError(f"{name} underflowed to zero.")
+    return result
+
+
+def _outward_float(name: str, value: Fraction, *, upward: bool) -> float:
+    if abs(value) > _MAX_FLOAT_EXACT:
+        raise ValueError(f"{name} exceeds the finite float range.")
+    result = float(value)
+    exact_result = Fraction(result)
+    if upward and exact_result < value:
+        return math.nextafter(result, math.inf)
+    if not upward and exact_result > value:
+        return math.nextafter(result, -math.inf)
+    return result
+
+
+def _float_at_bits(bits: int) -> float:
+    return struct.unpack(">d", struct.pack(">Q", bits))[0]
+
+
+def _sqrt_metric(name: str, squared: Fraction) -> float:
+    """Round a nonnegative rational's square root without rounding the radicand."""
+    if squared == 0:
+        return 0.0
+    if squared > _MAX_FLOAT_EXACT**2:
+        raise ValueError(f"{name} exceeds the finite float range.")
+    # Nonnegative binary64 values sort in the same order as their bit patterns.
+    # Find the largest representable value whose exact square is not too large.
+    lo, hi = 0, _MAX_FLOAT_BITS
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if Fraction(_float_at_bits(mid))**2 <= squared:
+            lo = mid
+        else:
+            hi = mid - 1
+    lower = _float_at_bits(lo)
+    lower_q = Fraction(lower)
+    if lower_q**2 == squared:
+        return lower
+    upper = _float_at_bits(lo + 1)
+    midpoint_sq = ((lower_q + Fraction(upper)) / 2)**2
+    result = lower if squared < midpoint_sq or (squared == midpoint_sq and lo % 2 == 0) else upper
+    if result == 0.0:
+        raise ValueError(f"{name} underflowed to zero.")
+    return result
+
+
+@dataclass(frozen=True)
+class _FittedCalibration:
+    alpha: float
+    alpha_fraction: Fraction
+    nominal_text: Optional[str]
+    min_sigma_setting: _MinSigmaSetting
+    quantile: float
+    exact_quantile: Fraction
+    count: int
+    scorer: Callable[[Mapping[str, Any]], Tuple[float, float]]
+    builtin: bool
+
+    @property
+    def min_sigma(self) -> float:
+        return self.min_sigma_setting.value
+
+    def nominal_fraction(self) -> Optional[Fraction]:
+        return 1 - self.alpha_fraction if self.builtin else None
+
+    def report_fields(self) -> Dict[str, Any]:
+        nominal = self.nominal_fraction()
+        return {
+            "execution_status": "computation_completed",
+            "lean_kernel_verified": False,
+            "independently_scientifically_validated": False,
+            "nominal_coverage": float(nominal) if nominal is not None else None,
+            "nominal_coverage_fraction": self.nominal_text,
+            "nominal_coverage_scope": (
+                "marginal_under_exchangeability_and_fixed_score" if self.builtin else None
+            ),
+            "score_rule_scope": "builtin" if self.builtin else "custom_callable_identity_only",
+        }
+
+
+class Conformal:
     """
-    DNA-EFM Condition-Aware Enzyme Kinetics Predictor & Split Conformal Calibrator.
+    Exact rank k = ceil((n + 1) * (1 - alpha)), rejecting n < 2 or k > n.
 
-    Adjusts basal `log10(kcat [s^-1])` predictions for explicit experimental conditions
-    `(temp_c, ph, ionic_strength_m, mg_mm)` relative to enzyme optima `(opt_temp_c, opt_ph)`
-    using an uncalibrated heuristic parametric curve and calibrates heteroscedastic
-    Split Conformal intervals:
-        I_{1-alpha}(x, c) = [mu(x, c) - q_hat * sigma(x, c), mu(x, c) + q_hat * sigma(x, c)]
-    Under exchangeability with a fixed nonconformity score, finite-sample marginal coverage
-    `>= 1 - alpha` holds when `q_hat` is the exact rational order statistic
-    `k = ceil((n + 1) * (1 - alpha))` with `k <= n` and interval endpoints apply directed
-    outward IEEE-754 floating-point rounding (`math.nextafter`); calibration sets too small
-    to satisfy `k <= n` are explicitly rejected rather than silently truncated.
+    For Python float alpha the shortest round-tripping decimal spelling defines
+    the rank parameter; exact rational, decimal and textual inputs retain
+    their exact values. The alpha getter displays a float; setting alpha
+    interprets the new input at its original precision. A change in the exact
+    parameter invalidates an old fit until calibration succeeds again.
+    Measurements, centers, and scales use binary64 values. Calibration and
+    evaluation require an explicit finite measured value on every row before
+    scoring any row. Each row supplies unique native string keys and indexed
+    values; scorers receive a shallow plain-dict snapshot retaining the raw
+    fields, not the original mapping. Prediction needs no measured value.
+    Construction and assignment normalize min_sigma to positive finite binary64,
+    without an implicit floor. Only a change to the effective value invalidates
+    an existing fit. A failed assignment does not affect the current setting.
+
+    Under exchangeability and a fixed scoring rule, the outward-rounded
+    intervals have nominal marginal coverage >= 1 - alpha. For custom scorers,
+    only callable identity (or a genuine bound method's owner and function)
+    and the values observed on each call are checked; callers must keep
+    hidden state fixed.
+    Custom numeric results do not carry a nominal coverage claim.
+    Non-finite or unrepresentably small nonzero metrics raise, not report success.
+    A failed fit leaves no published calibration; instances are not thread-safe.
     """
 
     def __init__(self, alpha: float = 0.10, min_sigma: float = 0.10) -> None:
-        alpha_f = _require_finite_float("alpha", alpha)
-        if not (0.0 < alpha_f < 1.0):
-            raise ValueError(f"Conformal miscoverage alpha must be in (0, 1), got {alpha!r}.")
-        min_sig_f = _require_finite_float("min_sigma", min_sigma)
-        if min_sig_f <= 0.0:
-            raise ValueError(f"min_sigma must be > 0, got {min_sigma!r}.")
-        self.alpha = alpha_f
-        self._alpha_fraction = Fraction(str(alpha)) if not isinstance(alpha, float) else Fraction(str(alpha_f))
-        self.min_sigma = max(1e-4, min_sig_f)
+        self._alpha_setting = _parse_alpha(alpha)
+        self._min_sigma_setting = _parse_min_sigma(min_sigma)
         self.q_hat: Optional[float] = None
-        self._q_hat_exact: Optional[Fraction] = None
-        self._q_hat_synced: Optional[float] = None
+        self._fit: Optional[_FittedCalibration] = None
+        self._fitting = False
+        self._setting_requires_refit: Optional[str] = None
         self.num_calibration_points: int = 0
 
-    @staticmethod
-    def condition_modulation_log10(
-        *,
-        temp_c: float = 37.0,
-        ph: float = 7.5,
-        ionic_strength_m: float = 0.15,
-        mg_mm: float = 5.0,
-        opt_temp_c: float = 37.0,
-        opt_ph: float = 7.5,
-        requires_divalent_metal: bool = True,
-    ) -> Tuple[float, float]:
-        """
-        Compute heuristic condition shift `(delta_log10_kcat, condition_ood_sigma_inflation)`:
-          - Quadratic pH penalty `-0.22 * |ph - opt_ph|^2` around `opt_ph`.
-          - Piecewise heuristic temperature curve relative to `dt_c = temp_c - opt_temp_c`:
-            linear rise `0.028 * dt_c` up to `opt_temp_c + 3.0 C` (peaking at `+0.084`),
-            followed by quadratic thermal decline `0.084 - 0.045 * (dt_c - 3.0)^2` above
-            `opt_temp_c + 3.0 C` (uncalibrated heuristic baseline, not empirical Arrhenius data).
-          - Linear salt screening penalty `-0.90 * max(0, ionic_strength_m - 0.15)` above `0.15 M`.
-          - Michaelis divalent metal saturation (`[Mg2+] / (1.0 + [Mg2+])` normalized to `5.0 mM`).
-        """
-        temp_f = _require_finite_float("temp_c", temp_c)
-        ph_f = _require_finite_float("ph", ph)
-        ionic_f = _require_finite_float("ionic_strength_m", ionic_strength_m)
-        mg_f = _require_finite_float("mg_mm", mg_mm)
-        opt_temp_f = _require_finite_float("opt_temp_c", opt_temp_c)
-        opt_ph_f = _require_finite_float("opt_ph", opt_ph)
+    @property
+    def alpha(self) -> float:
+        return self._alpha_setting.display
 
-        if ionic_f < 0.0:
-            raise ValueError(f"ionic_strength_m must be >= 0, got {ionic_strength_m!r}.")
-        if mg_f < 0.0:
-            raise ValueError(f"mg_mm must be >= 0, got {mg_mm!r}.")
+    @alpha.setter
+    def alpha(self, value: float) -> None:
+        new = _parse_alpha(value)
+        if new.exact == self._alpha_setting.exact:
+            return
+        self._alpha_setting = new
+        self._invalidate_for_setting_change("exact alpha")
 
-        d_ph = abs(ph_f - opt_ph_f)
-        ph_shift = -0.22 * (d_ph ** 2)
+    @property
+    def min_sigma(self) -> float:
+        return self._min_sigma_setting.value
 
-        dt_c = temp_f - opt_temp_f
-        if dt_c <= 3.0:
-            temp_shift = 0.028 * dt_c
-        else:
-            temp_shift = 0.084 - 0.045 * ((dt_c - 3.0) ** 2)
+    @min_sigma.setter
+    def min_sigma(self, value: float) -> None:
+        new = _parse_min_sigma(value)
+        if new.value == self._min_sigma_setting.value:
+            return
+        self._min_sigma_setting = new
+        self._invalidate_for_setting_change("effective min_sigma")
 
-        salt_shift = -0.90 * max(0.0, ionic_f - 0.15)
-        if bool(requires_divalent_metal):
-            mg_eff = max(1e-4, mg_f)
-            metal_shift = math.log10(mg_eff / (1.0 + mg_eff)) - math.log10(5.0 / 6.0)
-        else:
-            metal_shift = 0.0
+    def _invalidate_for_setting_change(self, setting: str) -> None:
+        if self._fit is not None:
+            self._setting_requires_refit = setting
+            self._clear_fit()
 
-        delta_log10 = ph_shift + temp_shift + salt_shift + metal_shift
-        ood_inflation = 0.06 * d_ph + 0.012 * abs(dt_c) + 0.40 * max(0.0, ionic_f - 0.25)
-        if not (math.isfinite(delta_log10) and math.isfinite(ood_inflation)):
-            raise ValueError("Non-finite condition modulation output.")
-        return delta_log10, ood_inflation
+    def _clear_fit(self) -> None:
+        self._fit = None
+        self.q_hat = None
+        self.num_calibration_points = 0
 
     def predict_point_and_sigma(self, record: Mapping[str, Any]) -> Tuple[float, float]:
-        if not isinstance(record, Mapping):
-            raise TypeError("record must be a Mapping.")
-        raw_basal = record["basal_log10_kcat"] if "basal_log10_kcat" in record else record.get("log10_kcat", 1.0)
-        basal = _require_finite_float("basal_log10_kcat", raw_basal)
-        raw_std = record["kcat_std"] if "kcat_std" in record else 0.25
-        kcat_std_f = _require_finite_float("kcat_std", raw_std)
-        if kcat_std_f < 0.0:
-            raise ValueError(f"kcat_std must be >= 0, got {raw_std!r}.")
-        base_std = max(self.min_sigma, kcat_std_f)
+        return Conformal._point_and_sigma_at(_snapshot_record(record), self.min_sigma)
 
-        delta_c, ood_inf = self.condition_modulation_log10(
-            temp_c=_require_finite_float("temp_c", record["temp_c"] if "temp_c" in record else 37.0),
-            ph=_require_finite_float("ph", record["ph"] if "ph" in record else 7.5),
-            ionic_strength_m=_require_finite_float(
-                "ionic_strength_m", record["ionic_strength_m"] if "ionic_strength_m" in record else 0.15
-            ),
-            mg_mm=_require_finite_float("mg_mm", record["mg_mm"] if "mg_mm" in record else 5.0),
-            opt_temp_c=_require_finite_float("opt_temp_c", record["opt_temp_c"] if "opt_temp_c" in record else 37.0),
-            opt_ph=_require_finite_float("opt_ph", record["opt_ph"] if "opt_ph" in record else 7.5),
-            requires_divalent_metal=bool(record.get("requires_divalent_metal", True)),
+    @staticmethod
+    def _point_and_sigma_at(record: Dict[str, Any], min_sigma: float) -> Tuple[float, float]:
+        raw_basal = record["basal"] if "basal" in record else record.get("log10", 1.0)
+        basal = _require_finite_float("basal", raw_basal)
+        raw_std = record["std"] if "std" in record else 0.25
+        std = _require_finite_float("std", raw_std)
+        if std < 0.0:
+            raise ValueError("std must be >= 0.")
+        scale = max(min_sigma, std)
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError("Non-finite or non-positive prediction scale.")
+        return basal, scale
+
+    @staticmethod
+    def _same_score_rule(left: Any, right: Any) -> bool:
+        if left is right:
+            return True
+        # A callable can present a misleading __class__. Only an actual
+        # method object may be identified by its bound owner and function.
+        return (
+            type(left) is MethodType
+            and type(right) is MethodType
+            and left.__self__ is right.__self__
+            and left.__func__ is right.__func__
         )
-        mu = basal + delta_c
-        sig = base_std + ood_inf
-        if not (math.isfinite(mu) and math.isfinite(sig)) or sig <= 0.0:
-            raise ValueError("Non-finite or non-positive kinetic prediction scale.")
-        return mu, sig
 
-    def fit_calibration(self, calibration_assays: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-        """Fit finite-sample Split Conformal quantile `q_hat` on calibration records with `measured_log10_kcat`."""
-        self.q_hat = None
-        self._q_hat_exact = None
-        self._q_hat_synced = None
-        self.num_calibration_points = 0
-        n = len(calibration_assays)
+    @staticmethod
+    def _score_at(
+        scorer: Callable[[Mapping[str, Any]], Tuple[float, float]],
+        builtin: bool,
+        record: Dict[str, Any],
+        min_sigma: float,
+    ) -> Tuple[float, float]:
+        if builtin:
+            return Conformal._point_and_sigma_at(record, min_sigma)
+        center, scale = scorer(record)
+        center_f = _require_finite_float("custom score center", center)
+        scale_f = _require_finite_float("custom score scale", scale)
+        if scale_f <= 0.0:
+            raise ValueError("Custom scoring scale must be positive.")
+        return center_f, scale_f
+
+    @staticmethod
+    def _same_float(value: Any, expected: float) -> bool:
+        return _finite_scalar_fraction(value) == Fraction(expected)
+
+    def _verify_fit(self, fit: _FittedCalibration) -> None:
+        if (
+            self._fit is not fit
+            or self._alpha_setting.exact != fit.alpha_fraction
+            or self._min_sigma_setting is not fit.min_sigma_setting
+            or not self._same_float(self.q_hat, fit.quantile)
+            or type(self.num_calibration_points) is not int
+            or self.num_calibration_points != fit.count
+            or not self._same_score_rule(self.predict_point_and_sigma, fit.scorer)
+        ):
+            raise ValueError("Calibration settings, scorer, or fitted quantile changed; refit before prediction.")
+
+    def _current_fit(self) -> _FittedCalibration:
+        fit = self._fit
+        if fit is None:
+            if self._setting_requires_refit is not None:
+                raise ValueError(f"The {self._setting_requires_refit} changed; refit before prediction or evaluation.")
+            raise RuntimeError("Call fit_calibration(...) before predict_interval(...) or evaluate_coverage(...).")
+        self._verify_fit(fit)
+        return fit
+
+    def fit_calibration(self, calibration: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        """Fit a finite-sample quantile for the current scorer and settings."""
+        if self._fitting:
+            raise RuntimeError("Reentrant calibration is not supported.")
+        self._fitting = True
+        try:
+            self._setting_requires_refit = None
+            self._clear_fit()
+            return self._fit_calibration(calibration)
+        except BaseException:
+            # No partial state, including mutations by a failing custom scorer.
+            self._clear_fit()
+            raise
+        finally:
+            self._fitting = False
+
+    def _fit_calibration(self, calibration: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        alpha_setting = self._alpha_setting
+        alpha, alpha_fraction = alpha_setting.display, alpha_setting.exact
+        min_sigma_setting = self._min_sigma_setting
+        min_sigma = min_sigma_setting.value
+        n = len(calibration)
         if n < 2:
-            raise ValueError("Split Conformal calibration requires at least 2 held-out assay measurements.")
-        rank = math.ceil((n + 1) * (Fraction(1, 1) - self._alpha_fraction))
+            raise ValueError("Split Conformal calibration requires at least 2 held-out observations.")
+        rank = math.ceil((n + 1) * (1 - alpha_fraction))
         if rank > n:
             raise ValueError(
-                f"Insufficient calibration data for finite Split Conformal interval at alpha={self.alpha}: "
+                f"Insufficient calibration data for finite Split Conformal interval at alpha={alpha}: "
                 f"required order-statistic rank={rank} > n={n}."
             )
 
-        scores_exact: List[Fraction] = []
-        for rec in calibration_assays:
-            if not isinstance(rec, Mapping):
-                raise TypeError("Each calibration assay record must be a Mapping.")
-            y_true = _require_finite_float("measured_log10_kcat", rec["measured_log10_kcat"])
-            mu, sig = self.predict_point_and_sigma(rec)
-            score_f = abs(y_true - mu) / sig
-            if not math.isfinite(score_f):
-                raise ValueError("Non-finite conformal calibration score.")
-            scores_exact.append(abs(Fraction(y_true) - Fraction(mu)) / Fraction(sig))
-
-        scores_exact.sort()
-        q_exact = scores_exact[rank - 1]
-        q_f = float(q_exact)
-        if not math.isfinite(q_f):
-            raise ValueError("Non-finite conformal calibration quantile.")
-        if Fraction(q_f) < q_exact:
-            q_f = math.nextafter(q_f, math.inf)
-        self.q_hat = q_f
-        self._q_hat_exact = q_exact
-        self._q_hat_synced = q_f
-        self.num_calibration_points = n
-        return {
-            "alpha": self.alpha,
-            "nominal_coverage": float(Fraction(1, 1) - self._alpha_fraction),
+        size_error = "Calibration sample size changed while fitting."
+        observed = _observe_batch(calibration, n, size_error)
+        if self._alpha_setting is not alpha_setting or self._min_sigma_setting is not min_sigma_setting:
+            raise ValueError("Calibration settings changed while fitting.")
+        scorer = self.predict_point_and_sigma
+        builtin = (
+            type(scorer) is MethodType
+            and scorer.__self__ is self
+            and scorer.__func__ is _BUILTIN_SCORE_RULE
+        )
+        scores: List[Fraction] = []
+        for snapshot, measured in observed:
+            mu, sigma = self._score_at(scorer, builtin, snapshot, min_sigma)
+            scores.append(abs(Fraction(measured) - Fraction(mu)) / Fraction(sigma))
+        if len(calibration) != n:
+            raise ValueError(size_error)
+        scores.sort()
+        q_exact = scores[rank - 1]
+        q = _outward_float("calibration quantile", q_exact, upward=True)
+        alpha_text = _fraction_text("alpha", alpha_fraction)
+        nominal_text = _fraction_text("nominal coverage", 1 - alpha_fraction) if builtin else None
+        fit = _FittedCalibration(
+            alpha, alpha_fraction, nominal_text, min_sigma_setting, q, q_exact, n, scorer, builtin,
+        )
+        report = {
+            **fit.report_fields(),
+            "alpha": alpha,
+            "alpha_fraction": alpha_text,
+            "min_sigma": min_sigma,
             "num_calibration_points": n,
             "order_statistic_rank": rank,
-            "q_hat": self.q_hat,
+            "q_hat": q,  # Upward display quantile; interval construction uses exact_quantile.
+        }
+        if (
+            self._alpha_setting is not alpha_setting
+            or self._min_sigma_setting is not min_sigma_setting
+            or self._fit is not None
+            or self.q_hat is not None
+            or type(self.num_calibration_points) is not int
+            or self.num_calibration_points != 0
+            or not self._same_score_rule(self.predict_point_and_sigma, scorer)
+        ):
+            raise ValueError("Calibration settings or scoring rule changed while fitting.")
+        self.q_hat = q
+        self.num_calibration_points = n
+        self._fit = fit  # Publish the usable calibration after report construction.
+        return report
+
+    def _interval_at(self, fit: _FittedCalibration, record: Dict[str, Any]) -> Dict[str, Any]:
+        mu, sigma = self._score_at(fit.scorer, fit.builtin, record, fit.min_sigma)
+        self._verify_fit(fit)
+        if fit.exact_quantile == 0:
+            lo, hi = mu, mu
+        else:
+            half_width = fit.exact_quantile * Fraction(sigma)
+            mu_q = Fraction(mu)
+            lo = _outward_float("lower interval endpoint", mu_q - half_width, upward=False)
+            hi = _outward_float("upper interval endpoint", mu_q + half_width, upward=True)
+        width = _finite_metric("interval width", Fraction(hi) - Fraction(lo))
+        return {
+            **fit.report_fields(),
+            "predicted": mu,
+            "effective_sigma": sigma,
+            "lower": lo,
+            "upper": hi,
+            "interval_width": width,
         }
 
     def predict_interval(self, record: Mapping[str, Any]) -> Dict[str, Any]:
-        if self.q_hat is None:
-            raise RuntimeError("Call fit_calibration(...) before predict_interval(...).")
-        if not math.isfinite(self.q_hat) or self.q_hat < 0.0:
-            raise ValueError(f"Invalid calibrated quantile q_hat={self.q_hat!r}.")
-        mu, sig = self.predict_point_and_sigma(record)
+        return self._interval_at(self._current_fit(), _snapshot_record(record))
 
-        use_exact = self._q_hat_exact is not None and self._q_hat_synced == self.q_hat
-        q_exact = self._q_hat_exact if use_exact else Fraction(self.q_hat)
-        assert q_exact is not None
-
-        if q_exact == 0:
-            half_w = 0.0
-            lo = mu
-            hi = mu
-            width = 0.0
-        else:
-            mu_q = Fraction(mu)
-            sig_q = Fraction(sig)
-            half_q = q_exact * sig_q
-            lo_q = mu_q - half_q
-            hi_q = mu_q + half_q
-
-            lo_exact_f = float(lo_q)
-            if math.isfinite(lo_exact_f) and Fraction(lo_exact_f) > lo_q:
-                lo_exact_f = math.nextafter(lo_exact_f, -math.inf)
-            hi_exact_f = float(hi_q)
-            if math.isfinite(hi_exact_f) and Fraction(hi_exact_f) < hi_q:
-                hi_exact_f = math.nextafter(hi_exact_f, math.inf)
-
-            # Conservative 1-ULP outward protection against IEEE-754 float64 inward rounding
-            half_w = math.nextafter(self.q_hat * sig, math.inf)
-            lo = min(lo_exact_f, math.nextafter(mu - half_w, -math.inf))
-            hi = max(hi_exact_f, math.nextafter(mu + half_w, math.inf))
-            width = hi - lo
-
-        if not all(math.isfinite(v) for v in (mu, sig, half_w, lo, hi, width)) or sig <= 0.0:
-            raise ValueError("Non-finite prediction interval bounds.")
-        return {
-            "predicted_log10_kcat": mu,
-            "effective_sigma": sig,
-            "lower_log10_kcat": lo,
-            "upper_log10_kcat": hi,
-            "interval_width_log10": width,
-            "nominal_coverage": float(Fraction(1, 1) - self._alpha_fraction),
-        }
-
-    def evaluate_coverage(self, test_assays: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-        """Evaluate empirical interval coverage, MAE, RMSE, and calibration gap on held-out test assays."""
-        if not test_assays:
-            raise ValueError("test_assays must be non-empty.")
+    def evaluate_coverage(self, test: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        """Return finite empirical metrics or raise if a result is not representable."""
+        expected_n = len(test)
+        if not expected_n:
+            raise ValueError("test must be non-empty.")
+        starting_fit = self._fit
+        size_error = "Test sample size changed while evaluating."
+        observed = _observe_batch(test, expected_n, size_error)
+        if self._fit is not starting_fit:
+            raise ValueError("Calibration changed while reading test records; refit before evaluation.")
+        fit = self._current_fit()
         covered = 0
-        abs_errs: List[float] = []
-        sq_errs: List[float] = []
-        widths: List[float] = []
-        for rec in test_assays:
-            if not isinstance(rec, Mapping):
-                raise TypeError("Each test assay record must be a Mapping.")
-            y_true = _require_finite_float("measured_log10_kcat", rec["measured_log10_kcat"])
-            pred = self.predict_interval(rec)
-            mu = float(pred["predicted_log10_kcat"])
-            lo = float(pred["lower_log10_kcat"])
-            hi = float(pred["upper_log10_kcat"])
-            if lo <= y_true <= hi:
+        abs_errs: List[Fraction] = []
+        widths: List[Fraction] = []
+        for snapshot, measured in observed:
+            pred = self._interval_at(fit, snapshot)
+            lo, hi = pred["lower"], pred["upper"]
+            if lo <= measured <= hi:
                 covered += 1
-            err = abs(y_true - mu)
-            abs_errs.append(err)
-            sq_errs.append(err * err)
-            widths.append(float(pred["interval_width_log10"]))
+            abs_errs.append(abs(Fraction(measured) - Fraction(pred["predicted"])))
+            widths.append(Fraction(hi) - Fraction(lo))
 
-        n = len(test_assays)
-        emp_cov = float(covered) / float(n)
-        nom_cov = float(Fraction(1, 1) - self._alpha_fraction)
+        n = len(abs_errs)
+        if len(test) != expected_n:
+            raise ValueError(size_error)
+        self._verify_fit(fit)
+        empirical = Fraction(covered, n)
+        nominal = fit.nominal_fraction()
+        mae = _finite_metric("MAE", sum(abs_errs) / n)
+        width = _finite_metric("mean interval width", sum(widths) / n)
+        rmse = _sqrt_metric("RMSE", sum(err**2 for err in abs_errs) / n)
         return {
-            "num_test_assays": n,
-            "nominal_coverage": nom_cov,
-            "empirical_coverage": emp_cov,
-            "coverage_calibration_error": abs(emp_cov - nom_cov),
-            "mae_log10_kcat": sum(abs_errs) / float(n),
-            "rmse_log10_kcat": math.sqrt(sum(sq_errs) / float(n)),
-            "mean_interval_width_log10": sum(widths) / float(n),
+            **fit.report_fields(),
+            "num_test": n,
+            "empirical_coverage": float(empirical),
+            "coverage_calibration_error": (
+                _finite_metric("coverage calibration error", abs(empirical - nominal))
+                if nominal is not None
+                else None
+            ),
+            "mae": mae,
+            "rmse": rmse,
+            "mean_interval_width": width,
         }
 
 
-__all__ = ["ConditionAwareConformalKinetics"]
+_BUILTIN_SCORE_RULE = Conformal.predict_point_and_sigma
+
+
+__all__ = ["Conformal"]

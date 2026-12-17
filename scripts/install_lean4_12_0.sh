@@ -5,11 +5,33 @@ LEAN_VERSION="4.12.0"
 INSTALL_PREFIX="${LEAN_INSTALL_PREFIX:-$HOME/.local/lean-${LEAN_VERSION}}"
 ARCH="$(uname -m)"
 
+# These expected digests come from outside the installation. Computing a
+# digest from the same unverified download would not authenticate anything.
+require_pin() {
+  if [[ ! "$1" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Missing or invalid trusted SHA-256: $2" >&2
+    exit 1
+  fi
+}
+
+check_bytes() {
+  local observed
+  observed="$(sha256sum < "$1")"
+  if [[ "${observed%% *}" != "$2" ]]; then
+    echo "SHA-256 mismatch; refusing to use $1" >&2
+    exit 1
+  fi
+}
+
+require_pin "${FORMALZYM_LEAN_SHA256:-}" FORMALZYM_LEAN_SHA256
+
 if [ -x "${INSTALL_PREFIX}/bin/lean" ]; then
+  check_bytes "${INSTALL_PREFIX}/bin/lean" "$FORMALZYM_LEAN_SHA256"
   "${INSTALL_PREFIX}/bin/lean" --version
   exit 0
 fi
 
+require_pin "${FORMALZYM_LEAN_ARCHIVE_SHA256:-}" FORMALZYM_LEAN_ARCHIVE_SHA256
 case "${ARCH}" in
   x86_64|amd64)
     ASSET="lean-${LEAN_VERSION}-linux.tar.zst"
@@ -28,9 +50,8 @@ TMP_ARCHIVE="$(mktemp "/tmp/${ASSET}.XXXXXX")"
 trap 'rm -f "${TMP_ARCHIVE}"' EXIT
 
 mkdir -p "${INSTALL_PREFIX}"
-curl -fsSL \
-  -A 'Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)' \
-  "${URL}" -o "${TMP_ARCHIVE}"
+curl -fsSL "${URL}" -o "${TMP_ARCHIVE}"
+check_bytes "$TMP_ARCHIVE" "$FORMALZYM_LEAN_ARCHIVE_SHA256"
 
 if command -v unzstd >/dev/null 2>&1; then
   tar --use-compress-program=unzstd -xf "${TMP_ARCHIVE}" -C "${INSTALL_PREFIX}" --strip-components=1
@@ -58,4 +79,5 @@ with archive_path.open("rb") as fh:
 PYEOF
 fi
 
+check_bytes "${INSTALL_PREFIX}/bin/lean" "$FORMALZYM_LEAN_SHA256"
 "${INSTALL_PREFIX}/bin/lean" --version

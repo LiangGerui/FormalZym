@@ -1,31 +1,21 @@
-"""Pure formal compositional theory, Lean 4.12.0 zero-sorryAx kernel, Z3/Fraction affine & interval solvers, Split-Conformal quantile algebra, and SE(3)+WLC geometric math tests."""
+"""Tests for fixed Lean proofs, rational affine checks, numerical routines and packaging."""
 
 from __future__ import annotations
 
 import ast
-
-import dataclasses
-
-from pip._vendor import pyproject_hooks
-
-import inspect
-
+import base64
+import csv
+import hashlib
+import json
 import math
-
 import os
-
-from pathlib import Path
-
+from pathlib import Path, PurePosixPath
 import re
-
+import secrets
 import shutil
-
+import stat
 import subprocess
-
 import sys
-
-from types import MappingProxyType
-
 import zipfile
 
 import pytest
@@ -34,376 +24,359 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 PKG_ROOT = REPO_ROOT
 
-from FormalZym.core.enzymology import (
-    FAMILY_EC_PREFIXES,
-    FAMILY_FORMAL_END_CHEMISTRY_SPECS,
-    FAMILY_PRIORITY_ORDER,
-)
 
-import FormalZym.verification.lean_bio_kernel as lean_bio_kernel_mod
 
 from FormalZym.verification.categorical_diagrams import (
     CategoricalLawMorphism,
-    ConformalEnzymeEnvelope,
-    DNAEndChemistryState,
     QuantitySpec,
     TypedInterfaceObject,
-    build_ber_end_chemistry_cascade_diagram,
-    compose_conformal_kinetic_cascade,
     compose_sequential,
     verify_diagram_commutativity,
-    verify_dna_end_chemistry_cascade,
 )
 
-from FormalZym.verification.conformal_kinetics import ConditionAwareConformalKinetics
+from FormalZym.verification.conformal_kinetics import Conformal
 
 from FormalZym.verification.connection_screen_z3 import (
-    DomainPortSpec,
-    evaluate_se3_bdna_helical_pullback,
     marko_siggia_wlc_force_kcal_mol_per_a,
     marko_siggia_wlc_free_energy_kcal_mol,
-    normalize_assay_window,
-    screen_domain_pair_universal_fiber,
 )
 
 from FormalZym.verification.lean_bio_kernel import (
     ALLOWED_LEAN_AXIOMS,
+    CORE_FORMAL_BIO_THEOREMS,
     FORMAL_BIO_PRELUDE_PATH,
-    VALID_END3_CHEM,
-    VALID_END5_CHEM,
-    VALID_LESION_TAGS,
-    VALID_STRAND_TOPOLOGIES,
-    find_lean4_binary,
-    sanitize_lean_source,
-    verify_lean4_obligation,
 )
 
-def test_lean4_formal_bio_prelude_direct_compilation() -> None:
-    """Compile verification/lean/FormalBio.lean directly via the resolved Lean 4.12.0 binary."""
-    lean_bin_str = find_lean4_binary()
-    if lean_bin_str is None:
-        pytest.skip("Lean 4.12.0 binary not installed or disabled via GLZYMFORGE_LEAN_BIN")
-    lean_bin = Path(lean_bin_str)
-    assert lean_bin.is_file() and os.access(lean_bin, os.X_OK)
-    assert FORMAL_BIO_PRELUDE_PATH.is_file()
+LEAN_PROOF_ASSETS = {
+    "FormalBio.lean": "04666c48625c6e3f3285459751bb416bb1709bdc91cf9da87ec51780aa2bc29b",
+    "ExactSplit.lean": "76b0e0a040e48820f43c73fa16e719c64cce7f00fd86a1d71984deffa769bfa8",
+    "TypedPaths.lean": "615b01d0ff6950706bc1d0a05b9c2aaa9764d8e990a40a3c4f4e44f1a26a256c",
+    "RationalBounds.lean": "85860a22f922ce5491e5467af5f938f58da01a72dbad6865e32ba84dcbfaa7f1",
+    "GeometricRelaxation.lean": "ceca7c74f96e4a9779a0840357d2b453ce408a78daa48bdfc654a0856e7bcb98",
+}
 
-    ver_proc = subprocess.run(
-        [str(lean_bin), "--version"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30.0,
-    )
-    assert ver_proc.returncode == 0
-    assert "4.12.0" in ver_proc.stdout
+# Fixed review inventory, independent of what the subprocess prints.
+LEAN_PUBLIC_THEOREMS = {
+    "FormalBio.lean": (
+        "FormalBio.BoundedBioMorphism.ext",
+        "FormalBio.BoundedBioMorphism.comp_maps_into",
+        "FormalBio.BoundedBioMorphism.comp_assoc",
+        "FormalBio.BoundedBioMorphism.id_comp",
+        "FormalBio.BoundedBioMorphism.comp_id",
+        "FormalBio.conformal_cascade_steady_state_safe",
+    ),
+    "ExactSplit.lean": (
+        "ExactSplit.ceilDiv_le_iff",
+        "ExactSplit.rank_pos",
+        "ExactSplit.rank_le_succ",
+        "ExactSplit.rank_le_iff",
+        "ExactSplit.rank_eq_succ_iff",
+        "ExactSplit.rank_bracket",
+        "ExactSplit.finite_iff_cross",
+        "ExactSplit.finite_rank_iff",
+        "ExactSplit.sharp_boundary",
+        "ExactSplit.lookup_none_iff",
+        "ExactSplit.lookup_some_iff",
+        "ExactSplit.inside_of_widen",
+        "ExactSplit.inside_of_larger_radius",
+        "ExactSplit.tenth_boundary",
+        "ExactSplit.twentieth_boundary",
+        "ExactSplit.nonunit_and_unreduced",
+        "ExactSplit.zero_and_singleton",
+        "ExactSplit.no_clipping",
+        "ExactSplit.endpoint_example",
+    ),
+    "TypedPaths.lean": (
+        "TypedPaths.walk_nil",
+        "TypedPaths.walk_append",
+        "TypedPaths.walk_append_iff",
+        "TypedPaths.comp_left_id",
+        "TypedPaths.comp_right_id",
+        "TypedPaths.comp_assoc",
+        "TypedPaths.act_id",
+        "TypedPaths.act_comp",
+        "TypedPaths.act_faithful",
+        "TypedPaths.act_injective",
+        "TypedPaths.run_nil",
+        "TypedPaths.run_iff",
+        "TypedPaths.run_iff_walk",
+        "TypedPaths.succeeds_iff",
+        "TypedPaths.exists_run_iff",
+        "TypedPaths.run_append",
+        "TypedPaths.run_append_iff",
+        "TypedPaths.weight_nil",
+        "TypedPaths.weight_singleton",
+        "TypedPaths.weight_append",
+        "TypedPaths.weight_comp",
+        "TypedPaths.Counterexample.value_injective",
+        "TypedPaths.Counterexample.collision",
+    ),
+    "RationalBounds.lean": (
+        "RationalBounds.le_refl",
+        "RationalBounds.lt_iff_sub_pos",
+        "RationalBounds.drop_positive_factor",
+        "RationalBounds.le_trans",
+        "RationalBounds.plus_mono",
+        "RationalBounds.times_mono_nonneg",
+        "RationalBounds.clear_positive_divisor",
+        "RationalBounds.lower_gap_iff",
+        "RationalBounds.ratio_bound",
+        "RationalBounds.sum_mono_of_pointwise",
+        "RationalBounds.sum_uniform_bound",
+        "RationalBounds.hypotheses_inhabited",
+        "RationalBounds.positive_gap_not_sufficient",
+        "RationalBounds.negative_and_mixed_examples",
+    ),
+    "GeometricRelaxation.lean": (
+        "GeometricRelaxation.square_nonneg",
+        "GeometricRelaxation.normSq_nonneg",
+        "GeometricRelaxation.coordinate_le_of_square_le",
+        "GeometricRelaxation.ball_subset_box",
+        "GeometricRelaxation.prove_on_ball_from_box",
+        "GeometricRelaxation.no_ball_witness_of_no_box_witness",
+        "GeometricRelaxation.the_relaxation_is_inhabited",
+        "GeometricRelaxation.closed_boundary_is_included",
+        "GeometricRelaxation.strict_box_counterexample",
+        "GeometricRelaxation.witness_converse_fails",
+    ),
+}
 
-    compile_proc = subprocess.run(
-        [str(lean_bin), str(FORMAL_BIO_PRELUDE_PATH)],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60.0,
-    )
-    assert compile_proc.returncode == 0, (
-        f"FormalBio.lean failed Lean 4.12.0 compilation:\n{compile_proc.stdout}\n{compile_proc.stderr}"
-    )
+_LEAN_AX = re.compile(
+    rb"'([A-Za-z][A-Za-z0-9_.]*)' "
+    rb"(?:does not depend on any axioms|depends on axioms: "
+    rb"\[([A-Za-z][A-Za-z0-9_.]*(?:, [A-Za-z][A-Za-z0-9_.]*)*)\])"
+)
+_FIXED_ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
-def test_verify_lean4_obligation_positive_and_axiom_footprint() -> None:
-    """Verify real Lean 4.12.0 obligation execution and strict standard axiom subset."""
-    lean_src = (
-        "namespace TestFormalBioKernel\n"
-        "open FormalBio\n"
-        "theorem junction_flux_ok : ConformalCascadeJunctionSafe 2 1 5 1 3 2 2 1 := by\n"
-        "  unfold ConformalCascadeJunctionSafe\n"
-        "  omega\n"
-        "end TestFormalBioKernel\n"
+
+def _sha256(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def _lean_binary() -> tuple[Path, str]:
+    """Require a local binary and a digest independently supplied by the runner."""
+    configured = os.environ.get("GLZYMFORGE_LEAN_BIN", "")
+    expected = os.environ.get("FORMALZYM_LEAN_SHA256", "")
+    if not configured or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError(
+            "Lean evidence not executed: set GLZYMFORGE_LEAN_BIN to an absolute "
+            "Lean 4.12.0 binary and FORMALZYM_LEAN_SHA256 to its independently verified SHA-256."
+        )
+    path = Path(configured)
+    if not path.is_absolute():
+        raise ValueError("GLZYMFORGE_LEAN_BIN must be an absolute path.")
+    binary = path.resolve(strict=True)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError("Configured Lean path is not executable.")
+    if _sha256(binary.read_bytes()) != expected:
+        raise ValueError("Configured Lean binary SHA-256 does not match the supplied pin.")
+    return binary, expected
+
+
+def _child_environment(sandbox: Path) -> dict[str, str]:
+    """Preserve host command lookup without inheriting Python/Lean/pip overlays."""
+    home = sandbox / "home"
+    temp = sandbox / "tmp"
+    home.mkdir()
+    temp.mkdir()
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith(("PYTHON", "PIP_", "LEAN_", "ELAN_", "DYLD_"))
+        and key.upper() not in {"LD_PRELOAD", "LD_LIBRARY_PATH", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"}
+    }
+    env.update(
+        HOME=str(home), USERPROFILE=str(home), TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp),
+        PIP_CONFIG_FILE=os.devnull, PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1",
+        PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
     )
-    res = verify_lean4_obligation(
-        lean_src,
-        ["TestFormalBioKernel.junction_flux_ok"],
-        include_formal_bio_prelude=True,
+    return env
+
+
+def _process_stdout(proc: subprocess.CompletedProcess[bytes], label: str) -> bytes:
+    if proc.returncode != 0:
+        raise ValueError(
+            f"{label}: nonzero or abnormal exit {proc.returncode}. "
+            f"stdout={proc.stdout[-1200:]!r} stderr={proc.stderr[-1200:]!r}"
+        )
+    if proc.stderr:
+        raise ValueError(f"{label}: unexpected stderr {proc.stderr[-1200:]!r}")
+    return proc.stdout
+
+
+def _lean_expected_audit_names(name: str, source_text: str) -> tuple[str, ...]:
+    module = name.removesuffix(".lean")
+    expected = LEAN_PUBLIC_THEOREMS[name]
+    declarations = re.findall(r"(?m)^theorem\s+([A-Za-z][A-Za-z0-9_]*)", source_text)
+    directives = re.findall(r"(?m)^#print axioms ([A-Za-z][A-Za-z0-9_.]*)$", source_text)
+    normalized = tuple(entry if "." in entry else f"{module}.{entry}" for entry in directives)
+    assert len(expected) == len(set(expected))
+    assert normalized == expected, (name, normalized, expected)
+    assert declarations == [entry.rsplit(".", 1)[-1] for entry in expected], name
+    return expected
+
+
+def _check_lean_axiom_log(
+    proc: subprocess.CompletedProcess[bytes], expected: tuple[str, ...], *, marker: str | None = None,
+) -> dict[str, frozenset[str]]:
+    label = "Lean transitive axiom report"
+    stdout = _process_stdout(proc, label)
+    if not stdout or not stdout.endswith(b"\n"):
+        raise ValueError(f"{label}: missing terminal newline or empty output.")
+    lines = stdout[:-1].split(b"\n")
+    required = expected + (marker,) if marker is not None else expected
+    observed: dict[str, frozenset[str]] = {}
+    for line in lines:
+        match = _LEAN_AX.fullmatch(line)
+        if match is None:
+            raise ValueError(f"{label}: unexplained or malformed stdout line {line!r}")
+        declaration = match[1].decode("ascii")
+        if declaration in observed:
+            raise ValueError(f"{label}: duplicate declaration {declaration}")
+        atoms = match[2].decode("ascii").split(", ") if match[2] else []
+        distinct = frozenset(atoms)
+        if len(atoms) != len(distinct) or not distinct <= _FIXED_ALLOWED_AXIOMS:
+            raise ValueError(f"{label}: duplicate or unapproved dependencies for {declaration}: {atoms}")
+        observed[declaration] = distinct
+    if tuple(observed) != required:
+        raise ValueError(f"{label}: incomplete, extraneous, or out-of-order declarations: {tuple(observed)}")
+    if marker is not None:
+        if observed.pop(marker):
+            raise ValueError(f"{label}: the termination marker itself has dependencies.")
+    return observed
+
+
+def _run(
+    argv: list[str], cwd: Path, env: dict[str, str], *, timeout: float,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            argv, cwd=cwd, env=env, check=False, stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"Timed out before obtaining complete subprocess evidence: {argv[0]}") from exc
+
+
+def test_lean4_fixed_assets_and_fail_closed_compilation(tmp_path: Path) -> None:
+    lean, binary_sha = _lean_binary()
+    assert ALLOWED_LEAN_AXIOMS == _FIXED_ALLOWED_AXIOMS
+    assert set(LEAN_PUBLIC_THEOREMS["FormalBio.lean"]) == set(CORE_FORMAL_BIO_THEOREMS)
+    assert set(LEAN_PUBLIC_THEOREMS) == set(LEAN_PROOF_ASSETS)
+    lean_folder = FORMAL_BIO_PRELUDE_PATH.parent
+    assert {path.name for path in lean_folder.glob("*.lean")} == set(LEAN_PROOF_ASSETS)
+    env = _child_environment(tmp_path)
+    direct_dir = tmp_path / "exact"
+    derivative_dir = tmp_path / "derivative"
+    direct_dir.mkdir()
+    derivative_dir.mkdir()
+    version = _process_stdout(_run([str(lean), "--version"], tmp_path, env, timeout=30), "Lean version")
+    assert re.fullmatch(
+        rb"Lean \(version 4\.12\.0, [A-Za-z0-9_.-]+, commit dc2533473114, Release\)\n", version
+    ), version
+    for name, expected_sha in LEAN_PROOF_ASSETS.items():
+        assert _sha256(lean.read_bytes()) == binary_sha
+        source = lean_folder / name
+        assert source.is_file() and not source.is_symlink()
+        source_bytes = source.read_bytes()
+        assert _sha256(source_bytes) == expected_sha, name
+        expected = _lean_expected_audit_names(name, source_bytes.decode("utf-8"))
+        direct = direct_dir / name
+        direct.write_bytes(source_bytes)
+        ordinary = _run([str(lean), name], direct_dir, env, timeout=60)
+        deps = _check_lean_axiom_log(ordinary, expected)
+        # A fresh, source-bound final theorem in a separate derivative tests end
+        # completion. It is not direct frozen output or publisher authentication.
+        marker = f"FormalZymAuditDone_{expected_sha[:16]}_{secrets.token_hex(16)}"
+        trailer = f"\n\ntheorem {marker} : True := True.intro\n#print axioms {marker}\n".encode("ascii")
+        derivative = derivative_dir / name
+        derivative.write_bytes(source_bytes + trailer)
+        with_marker = _run([str(lean), name], derivative_dir, env, timeout=60)
+        assert _check_lean_axiom_log(with_marker, expected, marker=marker) == deps
+        assert with_marker.stdout == ordinary.stdout + (
+            f"'{marker}' does not depend on any axioms\n".encode("ascii")
+        ), name
+        assert derivative.read_bytes() == source_bytes + trailer
+        assert _sha256(direct.read_bytes()) == _sha256(source.read_bytes()) == expected_sha
+        assert _sha256(lean.read_bytes()) == binary_sha
+
+
+_TEST_AXIOM_LINE = b"'M.first' depends on axioms: [propext, Quot.sound]\n"
+_TEST_EMPTY_LINE = b"'M.second' does not depend on any axioms\n"
+_TEST_MARKER = b"'AuditDone' does not depend on any axioms\n"
+_TEST_COMPLETE = _TEST_AXIOM_LINE + _TEST_EMPTY_LINE + _TEST_MARKER
+
+
+def test_lean_evidence_accepts_only_exact_allowed_fixture() -> None:
+    parsed = _check_lean_axiom_log(
+        subprocess.CompletedProcess(["fixture"], 0, _TEST_COMPLETE, b""),
+        ("M.first", "M.second"), marker="AuditDone",
     )
-    assert res["lean_kernel_verified"] is True
-    assert res["sorry_free"] is True
-    assert res["static_sanitized"] is True
-    assert res["returncode"] == 0
-    assert res["execution_status"] == "software_integrity_passed"
-    allowed = {"propext", "Classical.choice", "Quot.sound"}
-    assert ALLOWED_LEAN_AXIOMS == frozenset(allowed)
-    assert set(res["axioms_union"]) <= allowed
-    for thm_axs in res["theorem_axioms"].values():
-        assert set(thm_axs) <= allowed
+    assert parsed == {"M.first": frozenset({"propext", "Quot.sound"}), "M.second": frozenset()}
+
 
 @pytest.mark.parametrize(
-    ("escape_token", "injected_source"),
+    ("code", "stdout", "stderr"),
     [
-        ("sorry", "theorem bad_thm : (1 : Int) = 2 := by sorry"),
-        ("admit", "theorem bad_thm : (1 : Int) = 2 := by admit"),
-        ("axiom", "axiom bad_ax : (1 : Int) = 2\ntheorem bad_thm : (1 : Int) = 2 := bad_ax"),
-        ("native_decide", "theorem bad_thm : (1 : Int) = 1 := by native_decide"),
+        pytest.param(0, _TEST_COMPLETE, b"unexpected stderr\n", id="unexpected-stderr"),
+        pytest.param(1, _TEST_COMPLETE, b"", id="nonzero-exit"),
+        pytest.param(-9, _TEST_COMPLETE, b"", id="abnormal-exit"),
+        pytest.param(0, _TEST_AXIOM_LINE + _TEST_EMPTY_LINE, b"", id="missing-completion"),
+        pytest.param(0, _TEST_COMPLETE[:-1], b"", id="truncated-final-newline"),
+        pytest.param(0, _TEST_AXIOM_LINE + _TEST_MARKER, b"", id="missing-declaration"),
+        pytest.param(0, _TEST_AXIOM_LINE + _TEST_COMPLETE, b"", id="duplicate-declaration"),
+        pytest.param(0, _TEST_EMPTY_LINE + _TEST_AXIOM_LINE + _TEST_MARKER, b"", id="reordered-declarations"),
+        pytest.param(0, _TEST_COMPLETE.replace(b"M.second", b"M.third"), b"", id="unknown-declaration"),
+        pytest.param(0, _TEST_COMPLETE + b"malformed dependency record\n", b"", id="trailing-garbage"),
+        pytest.param(0, _TEST_COMPLETE + b"\n", b"", id="trailing-blank"),
+        pytest.param(0, _TEST_COMPLETE.replace(b"propext,", b"propext,,"), b"", id="malformed-dependencies"),
+        pytest.param(0, _TEST_COMPLETE.replace(b"Quot.sound", b"propext"), b"", id="duplicate-dependency"),
+        pytest.param(0, _TEST_COMPLETE.replace(b"Quot.sound", b"sorryAx"), b"", id="forbidden-dependency"),
+        pytest.param(0, _TEST_COMPLETE.replace(b"Quot.sound", b"M.unknown"), b"", id="unknown-dependency"),
+        pytest.param(0, _TEST_COMPLETE.replace(b"AuditDone", b"WrongDone"), b"", id="incorrect-completion"),
+        pytest.param(0, _TEST_COMPLETE.replace(b"AuditDone' does not depend on any axioms",
+                                              b"AuditDone' depends on axioms: [propext]"),
+                     b"", id="completion-with-dependency"),
     ],
 )
-def test_verify_lean4_obligation_rejects_escape_hatches(
-    escape_token: str,
-    injected_source: str,
-) -> None:
-    """Verify static and kernel rejection of sorry, admit, axiom, and native_decide."""
-    san = sanitize_lean_source(injected_source)
-    assert san["sanitized"] is False
-    assert escape_token in san["forbidden_tokens_found"]
-
-    res = verify_lean4_obligation(
-        injected_source,
-        ["bad_thm"],
-        include_formal_bio_prelude=False,
-    )
-    assert res["lean_kernel_verified"] is False
-    assert res["sorry_free"] is False
-    assert escape_token in str(res.get("status_reason", ""))
-
-def test_verify_lean4_obligation_missing_binary_honest_not_executed(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Verify nonexistent GLZYMFORGE_LEAN_BIN / masked host paths return honest not_executed."""
-    lean_bio_kernel_mod._KERNEL_CACHE.clear()
-    monkeypatch.setenv("GLZYMFORGE_LEAN_BIN", "/tmp/nonexistent_lean_bin")
-    monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.setenv("HOME", str(tmp_path))
-
-    assert find_lean4_binary() is None
-    res_env = verify_lean4_obligation(
-        "theorem honest_probe : (2 : Int) + 2 = 4 := by decide",
-        ["honest_probe"],
-        include_formal_bio_prelude=False,
-    )
-    assert res_env["lean_kernel_verified"] is False
-    assert res_env["execution_status"] == "not_executed"
-    assert res_env["status_reason"] == "lean4_binary_not_found"
-
-    # Explicit monkeypatch of find_lean4_binary -> None even without env override
-    monkeypatch.delenv("GLZYMFORGE_LEAN_BIN", raising=False)
-    monkeypatch.setattr(lean_bio_kernel_mod, "find_lean4_binary", lambda: None)
-    lean_bio_kernel_mod._KERNEL_CACHE.clear()
-    res_mock = verify_lean4_obligation(
-        "theorem honest_probe_2 : (3 : Int) + 4 = 7 := by decide",
-        ["honest_probe_2"],
-        include_formal_bio_prelude=False,
-    )
-    assert res_mock["lean_kernel_verified"] is False
-    assert res_mock["execution_status"] == "not_executed"
-
-def test_family_formal_end_chemistry_specs_complete_and_immutable() -> None:
-    """Verify 9-family coverage and deep MappingProxyType read-only immutability."""
-    assert isinstance(FAMILY_FORMAL_END_CHEMISTRY_SPECS, MappingProxyType)
-    assert len(FAMILY_FORMAL_END_CHEMISTRY_SPECS) == 9
-    assert set(FAMILY_FORMAL_END_CHEMISTRY_SPECS.keys()) == set(FAMILY_PRIORITY_ORDER)
-
-    with pytest.raises(TypeError):
-        FAMILY_FORMAL_END_CHEMISTRY_SPECS["synthetic_family"] = {}  # type: ignore[index]
-
-    required_fields = {
-        "family_id",
-        "substrate_topology",
-        "product_topology",
-        "requires_5p_end",
-        "produces_5p_end",
-        "requires_3p_end",
-        "produces_3p_end",
-        "cofactor_reaction",
-        "ec_prefixes",
-    }
-    for fam_id, spec in FAMILY_FORMAL_END_CHEMISTRY_SPECS.items():
-        assert isinstance(spec, MappingProxyType)
-        assert required_fields <= set(spec.keys())
-        assert spec["family_id"] == fam_id
-        assert isinstance(spec["ec_prefixes"], tuple) and spec["ec_prefixes"] == FAMILY_EC_PREFIXES[fam_id]
-        with pytest.raises(TypeError):
-            spec["produces_5p_end"] = "mutated_5p"  # type: ignore[index]
-
-def test_ber_monofunctional_and_bifunctional_cascades_and_illegal_skips() -> None:
-    """Verify Lean-backed 4-step mono/bifunctional BER composition and illegal skip refutations."""
-    mono = build_ber_end_chemistry_cascade_diagram(
-        bifunctional_lyase_branch=False,
-        verify_with_lean=True,
-    )
-    assert mono["composable"] is True
-    assert mono["formal_end_chemistry_valid"] is True
-    assert mono["lean_kernel_verified"] is True
-    assert mono["final_state"] == {
-        "topology": "intact_dsDNA",
-        "end5": "intact_5p",
-        "end3": "intact_3p",
-        "lesion": "none",
-    }
-
-    bifunc = build_ber_end_chemistry_cascade_diagram(
-        bifunctional_lyase_branch=True,
-        verify_with_lean=True,
-    )
-    assert bifunc["composable"] is True
-    assert bifunc["formal_end_chemistry_valid"] is True
-    assert bifunc["lean_kernel_verified"] is True
-    assert bifunc["final_state"] == {
-        "topology": "intact_dsDNA",
-        "end5": "intact_5p",
-        "end3": "intact_3p",
-        "lesion": "none",
-    }
-
-    # Illegal skip 1: UDG >> APE1 >> Ligase (skipping PolB leaves residual drp_5p and gapped_dsDNA)
-    mono_steps = mono["steps"]
-    skip_drp = verify_dna_end_chemistry_cascade(
-        [mono_steps[0], mono_steps[1], mono_steps[3]],
-        verify_with_lean=True,
-    )
-    assert skip_drp["composable"] is False
-    assert skip_drp["formal_end_chemistry_valid"] is False
-    assert skip_drp["lean_refutation_verified"] is True
-    assert "drp_5p" in str(skip_drp["mismatch_reason"])
-
-    # Illegal skip 2: NEIL1 >> PolB (skipping APE1 3'-PDE leaves residual pua_3p)
-    bi_steps = bifunc["steps"]
-    skip_pua = verify_dna_end_chemistry_cascade(
-        [bi_steps[0], bi_steps[2]],
-        verify_with_lean=True,
-    )
-    assert skip_pua["composable"] is False
-    assert skip_pua["formal_end_chemistry_valid"] is False
-    assert skip_pua["lean_refutation_verified"] is True
-    assert "pua_3p" in str(skip_pua["mismatch_reason"])
-
-def test_conformal_kinetic_cascade_safe_zone_and_bottleneck_or_cap_rejection() -> None:
-    """Verify triple Fraction + Z3 + Lean steady-state cascade proof and bottleneck/cap rejections."""
-    st0 = DNAEndChemistryState("lesion_dsDNA", "intact_5p", "intact_3p", "uracil")
-    st1 = DNAEndChemistryState("ap_site_dsDNA", "intact_5p", "intact_3p", "abasic")
-    st2 = DNAEndChemistryState("gapped_dsDNA", "drp_5p", "oh_3p", "none")
-
-    env1 = ConformalEnzymeEnvelope(
-        name="UDG",
-        substrate=st0,
-        product=st1,
-        vmax_lo_um_s=1.2,
-        vmax_hi_um_s=2.0,
-        km_lo_um=0.4,
-        km_hi_um=1.0,
-        alpha=0.05,
-        delta_g_kcal_mol=-4.5,
-        family_id="dna_repair_glycosylases",
-        ec_number="3.2.2.27",
-    )
-    env2_safe = ConformalEnzymeEnvelope(
-        name="APE1",
-        substrate=st1,
-        product=st2,
-        vmax_lo_um_s=5.0,
-        vmax_hi_um_s=8.0,
-        km_lo_um=0.5,
-        km_hi_um=1.5,
-        alpha=0.05,
-        delta_g_kcal_mol=-5.0,
-        family_id="nucleases_dnase",
-        ec_number="3.1.25.1",
-    )
-    # Safe zone: Vmax1_hi=2.0 < Vmax2_lo=5.0; [I1]*_max = (1.5 * 2.0) / (5.0 - 2.0) = 1.0 uM <= 1.5 uM
-    res_safe = compose_conformal_kinetic_cascade(
-        [env1, env2_safe],
-        cytotoxic_intermediate_caps_um=[1.5],
-        verify_with_lean=True,
-    )
-    assert res_safe["composable"] is True
-    assert res_safe["conformal_flux_safe"] is True
-    assert res_safe["feasible"] is True
-    assert res_safe["z3_verified"] is True
-    assert res_safe["lean_kernel_verified"] is True
-    assert res_safe["steady_state_flux_lower_bound_um_s"] == pytest.approx(1.2)
-    assert res_safe["max_intermediate_upper_bound_um"] == pytest.approx(1.0)
-    assert res_safe["joint_conformal_confidence_lower_bound"] == pytest.approx(0.90)
-
-    # Capacity bottleneck: Vmax1_hi=2.0 >= Vmax2_lo=1.8
-    env2_bottleneck = ConformalEnzymeEnvelope(
-        name="APE1_slow",
-        substrate=st1,
-        product=st2,
-        vmax_lo_um_s=1.8,
-        vmax_hi_um_s=3.0,
-        km_lo_um=0.5,
-        km_hi_um=1.5,
-        alpha=0.05,
-        delta_g_kcal_mol=-5.0,
-        family_id="nucleases_dnase",
-        ec_number="3.1.25.1",
-    )
-    res_bneck = compose_conformal_kinetic_cascade(
-        [env1, env2_bottleneck],
-        cytotoxic_intermediate_caps_um=[10.0],
-        verify_with_lean=True,
-    )
-    assert res_bneck["composable"] is False
-    assert res_bneck["conformal_flux_safe"] is False
-    assert res_bneck["failure_stage"] == "downstream_clearance_bottleneck"
-
-    # Steady-state intermediate upper-bound exceedance: [I1]*_max = 1.0 uM > cap 0.5 uM
-    res_cap = compose_conformal_kinetic_cascade(
-        [env1, env2_safe],
-        cytotoxic_intermediate_caps_um=[0.5],
-        verify_with_lean=True,
-    )
-    assert res_cap["composable"] is False
-    assert res_cap["conformal_flux_safe"] is False
-    assert res_cap["failure_stage"] == "cytotoxic_intermediate_cap_exceeded"
-
-@pytest.mark.parametrize(
-    ("bad_label", "env1_overrides", "env2_overrides"),
-    [
-        ("vmax_nan", {"vmax_lo_um_s": float("nan")}, {}),
-        ("km_pos_inf", {"km_hi_um": float("inf")}, {}),
-        ("vmax_bool", {"vmax_lo_um_s": True}, {}),
-        ("alpha_sum_ge_1", {"alpha": 0.60}, {"alpha": 0.40}),
-        ("delta_g_non_negative", {"delta_g_kcal_mol": 0.0}, {}),
-    ],
-)
-def test_conformal_kinetic_cascade_invalid_parameters_raise_value_error(
-    bad_label: str,
-    env1_overrides: Dict[str, Any],
-    env2_overrides: Dict[str, Any],
-) -> None:
-    """Verify NaN, Inf, bool, sum(alpha_k) >= 1, and DeltaG_k >= 0 raise ValueError."""
-    st0 = DNAEndChemistryState("lesion_dsDNA", "intact_5p", "intact_3p", "uracil")
-    st1 = DNAEndChemistryState("ap_site_dsDNA", "intact_5p", "intact_3p", "abasic")
-    st2 = DNAEndChemistryState("gapped_dsDNA", "drp_5p", "oh_3p", "none")
-
-    base1: Dict[str, Any] = {
-        "name": f"UDG_{bad_label}",
-        "substrate": st0,
-        "product": st1,
-        "vmax_lo_um_s": 1.0,
-        "vmax_hi_um_s": 2.0,
-        "km_lo_um": 0.5,
-        "km_hi_um": 1.0,
-        "alpha": 0.05,
-        "delta_g_kcal_mol": -4.5,
-    }
-    base2: Dict[str, Any] = {
-        "name": f"APE1_{bad_label}",
-        "substrate": st1,
-        "product": st2,
-        "vmax_lo_um_s": 5.0,
-        "vmax_hi_um_s": 8.0,
-        "km_lo_um": 0.5,
-        "km_hi_um": 1.5,
-        "alpha": 0.05,
-        "delta_g_kcal_mol": -5.0,
-    }
-    base1.update(env1_overrides)
-    base2.update(env2_overrides)
-
+def test_lean_evidence_rejects_incomplete_or_invalid_records(code: int, stdout: bytes, stderr: bytes) -> None:
     with pytest.raises(ValueError):
-        compose_conformal_kinetic_cascade([base1, base2], verify_with_lean=True)
+        _check_lean_axiom_log(
+            subprocess.CompletedProcess(["fixture"], code, stdout, stderr),
+            ("M.first", "M.second"), marker="AuditDone",
+        )
 
-def test_se3_bdna_helical_pullback_and_marko_siggia_wlc_derivative_identity() -> None:
-    """Verify central-difference WLC d(DeltaG)/dd == F_WLC (<1e-7) and SE(3) helical pullback."""
-    contour_len_a = 64.8  # 18 aa * 3.6 A/aa
+
+def test_lean_path_is_not_implicitly_substituted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GLZYMFORGE_LEAN_BIN", raising=False)
+    monkeypatch.delenv("FORMALZYM_LEAN_SHA256", raising=False)
+    with pytest.raises(ValueError, match="Lean evidence not executed"):
+        _lean_binary()
+
+
+def test_lean_wrong_digest_is_rejected_before_execution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    binary = tmp_path / "inert-file"
+    binary.write_bytes(b"not a Lean executable")
+    binary.chmod(0o700)
+    monkeypatch.setenv("GLZYMFORGE_LEAN_BIN", str(binary))
+    monkeypatch.setenv("FORMALZYM_LEAN_SHA256", "0" * 64)
+    with pytest.raises(ValueError, match="SHA-256 does not match"):
+        _lean_binary()
+
+
+def test_timed_out_evidence_is_not_accepted(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def timeout(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        raise subprocess.TimeoutExpired("fixture", timeout=1, output=_TEST_COMPLETE)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(ValueError, match="Timed out"):
+        _run(["fixture"], tmp_path, {}, timeout=1)
+
+def test_marko_siggia_wlc_derivative_identity() -> None:
+    """Verify central-difference WLC d(DeltaG)/dd == F_WLC (<1e-7)."""
+    contour_len_a = 64.8
     temp_k = 310.15
     lp_a = 3.8
     h = 1e-5
@@ -426,110 +399,10 @@ def test_se3_bdna_helical_pullback_and_marko_siggia_wlc_derivative_identity() ->
     with pytest.raises(ValueError):
         marko_siggia_wlc_free_energy_kcal_mol(contour_len_a, contour_len_a, temp_k=temp_k)
 
-    dom_a = DomainPortSpec(
-        domain_id="cat_nuclease",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        role="catalytic",
-        c_term_xyz=(18.0, 0.0, 0.0),
-        dna_footprint_bp=6,
-        dna_helical_phase_deg=0.0,
-    )
-    dom_b = DomainPortSpec(
-        domain_id="hhh_clamp",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        role="dna_binding",
-        n_term_xyz=(42.0, 0.0, 0.0),
-        dna_footprint_bp=5,
-        dna_helical_phase_deg=0.0,
-    )
-    se3_ok = evaluate_se3_bdna_helical_pullback(dom_a, dom_b, verify_with_lean=True)
-    assert se3_ok["compatible"] is True
-    assert se3_ok["se3_feasible"] is True
-    assert se3_ok["z3_verified"] is True
-    assert se3_ok["lean_kernel_verified"] is True
-    assert 4 <= int(se3_ok["witness_linker_len_aa"]) <= 36
 
-    dom_clash = DomainPortSpec(
-        domain_id="dbd_clash",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        role="dna_binding",
-        n_term_xyz=(20.0, 0.0, 0.0),  # 2.0 A < 4.5 A clearance
-        dna_footprint_bp=5,
-        dna_helical_phase_deg=0.0,
-    )
-    se3_clash = evaluate_se3_bdna_helical_pullback(dom_a, dom_clash, verify_with_lean=True)
-    assert se3_clash["compatible"] is False
-    assert se3_clash["se3_feasible"] is False
-    assert se3_clash["lean_kernel_verified"] is False
 
-def test_round4_doc_4tuple_state_enum_parity_and_no_legacy_5tuple_identifiers() -> None:
-    """Verify docs/Formal_Compositional_Enzymology_Spec.md 4-tuple enum parity with Python and Lean."""
-    doc_path = REPO_ROOT / "docs" / "Formal_Compositional_Enzymology_Spec.md"
-    doc_txt = doc_path.read_text(encoding="utf-8")
-    lean_txt = FORMAL_BIO_PRELUDE_PATH.read_text(encoding="utf-8")
-
-    field_names = tuple(f.name for f in dataclasses.fields(DNAEndChemistryState))
-    assert field_names == ("topology", "end5", "end3", "lesion")
-
-    def _extract_lean_inductive_ctors(type_name: str) -> set[str]:
-        m = re.search(
-            rf"inductive\s+{re.escape(type_name)}\s+where(.*?)deriving\b",
-            lean_txt,
-            flags=re.DOTALL,
-        )
-        assert m is not None, f"Missing inductive {type_name} in FormalBio.lean"
-        return set(re.findall(r"\|\s*([A-Za-z0-9_]+)", m.group(1)))
-
-    assert _extract_lean_inductive_ctors("StrandTopology") == set(VALID_STRAND_TOPOLOGIES)
-    assert _extract_lean_inductive_ctors("End5Chem") == set(VALID_END5_CHEM)
-    assert _extract_lean_inductive_ctors("End3Chem") == set(VALID_END3_CHEM)
-    assert _extract_lean_inductive_ctors("LesionTag") == set(VALID_LESION_TAGS)
-
-    all_canonical_enums = (
-        set(VALID_STRAND_TOPOLOGIES)
-        | set(VALID_END5_CHEM)
-        | set(VALID_END3_CHEM)
-        | set(VALID_LESION_TAGS)
-    )
-    for ident in sorted(all_canonical_enums):
-        assert ident in doc_txt, f"Canonical 4-tuple enum {ident!r} missing from {doc_path.name}"
-
-    for topo in VALID_STRAND_TOPOLOGIES:
-        st = DNAEndChemistryState(topo, "intact_5p", "intact_3p", "none")
-        assert st.topology == topo
-
-    for legacy_tok in ("OH3", "PUA3", "dRP5", "damagedBase"):
-        assert re.search(rf"\b{re.escape(legacy_tok)}\b", doc_txt) is None, (
-            f"Found deprecated 5-tuple identifier {legacy_tok!r} in {doc_path.name}"
-        )
-
-@pytest.mark.parametrize(
-    "directive_snippet",
-    [
-        "theorem t_meta_exit : (1 : Int) + 1 = 2 := by decide\n#exit",
-        "theorem t_meta_print : (1 : Int) + 1 = 2 := by decide\n#print axioms t_meta_print",
-    ],
-)
-def test_round4_lean_meta_directives_exit_and_print_axioms_blocked(
-    directive_snippet: str,
-) -> None:
-    """Verify verify_lean4_obligation blocks embedded #exit and #print axioms meta-directives."""
-    thm_name = "t_meta_exit" if "t_meta_exit" in directive_snippet else "t_meta_print"
-    san = sanitize_lean_source(directive_snippet)
-    assert san["sanitized"] is False
-    res = verify_lean4_obligation(
-        directive_snippet,
-        [thm_name],
-        include_formal_bio_prelude=False,
-    )
-    assert res["lean_kernel_verified"] is False
-    assert res["sorry_free"] is False
-
-def test_round5_full_repo_all_scopes_ast_zero_dead_imports() -> None:
-    """Scan all 88+ Python files across module, Try, FunctionDef, AsyncFunctionDef, and ClassDef scopes for dead imports."""
+def test_source_tree_ast_zero_dead_imports() -> None:
+    """Scan the Python source tree for unused imports in module, function, and class scopes."""
     py_files = [
         pf
         for pf in sorted(REPO_ROOT.rglob("*.py"))
@@ -598,21 +471,17 @@ def test_round5_full_repo_all_scopes_ast_zero_dead_imports() -> None:
         ]
 
     dead_imports: list[str] = []
-    saw_open_jsonl_stream = False
     for pf in py_files:
         tree = ast.parse(pf.read_text(encoding="utf-8"), filename=str(pf))
         is_init = pf.name == "__init__.py"
         rel_pf = pf.relative_to(REPO_ROOT).as_posix()
         for node in ast.walk(tree):
             if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if rel_pf == "verification/lean_bio_kernel.py" and getattr(node, "name", "") == "verify_lean4_obligation":
-                    saw_open_jsonl_stream = True
                 unused = _scan_scope(node, is_init_module=is_init)
                 if unused:
                     scope_nm = getattr(node, "name", "<module>")
                     dead_imports.append(f"{rel_pf}:{scope_nm} -> {unused}")
 
-    assert saw_open_jsonl_stream is True
     assert not dead_imports, f"Dead imports detected across repository scopes: {dead_imports}"
 
 def test_formalgen_quantity_spec_triple_signature_and_eq1_domain_inclusion() -> None:
@@ -721,295 +590,151 @@ def test_formalgen_blackbox_nonlinear_never_receives_universal_proof() -> None:
     assert comm["omitted_nonlinear_constraints"] is True
     assert comm["lean_kernel_verified"] is False
 
-def test_glz_r6_001_lean4_raw_string_eval_stdout_forgery_blocked_and_valid_theorem_verified(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """GLZ-R6-001: Block raw-string lexer desync + #eval stdout forgery; compile genuine Lean 4.12.0 proof."""
-    exploit_source = (
-        'def desync_str : String := r#"\\"#\n'
-        "#eval (do\n"
-        '  let h <- IO.FS.Handle.mk "/dev/stdout" IO.FS.Mode.write\n'
-        '  h.putStrLn "\'pwn_false\' depends on axioms: [propext]"\n'
-        "  h.flush\n"
-        "  IO.Process.exit 0)\n"
-        "theorem pwn_false : 1 = 2 := sorry\n"
-    )
-    san_bad = sanitize_lean_source(exploit_source)
-    assert san_bad["sanitized"] is False
-    for expected_tok in ('r#"', "/dev/stdout", "IO.FS.Handle", "IO.Process.exit", "sorry"):
-        assert expected_tok in san_bad["forbidden_tokens_found"]
 
-    rep_bad = verify_lean4_obligation(
-        exploit_source,
-        ["pwn_false"],
-        include_formal_bio_prelude=False,
-    )
-    assert rep_bad["lean_kernel_verified"] is False
-    assert rep_bad["sorry_free"] is False
-    assert rep_bad["execution_status"] == "execution_failed"
+def _wheel_bytes(wheel_path: Path) -> dict[str, bytes]:
+    with zipfile.ZipFile(wheel_path) as wheel:
+        names = wheel.namelist()
+        assert len(names) == len(set(names))
+        for member in wheel.infolist():
+            path = PurePosixPath(member.filename)
+            assert not path.is_absolute() and ".." not in path.parts and chr(92) not in member.filename
+            assert not stat.S_ISLNK(member.external_attr >> 16)
+            assert not member.filename.endswith((".pth", "/sitecustomize.py", "/usercustomize.py"))
+        record, = [name for name in names if name.endswith(".dist-info/RECORD")]
+        payload: dict[str, bytes] = {}
+        for name, encoded_hash, size in csv.reader(wheel.read(record).decode("utf-8").splitlines()):
+            assert name not in payload
+            body = wheel.read(name)
+            payload[name] = body
+            if name == record:
+                assert encoded_hash == size == ""
+            else:
+                digest = base64.urlsafe_b64encode(hashlib.sha256(body).digest()).decode("ascii").rstrip("=")
+                assert encoded_hash == "sha256=" + digest and size == str(len(body)), name
+        assert set(payload) == {name for name in names if not name.endswith("/")}
+        return payload
 
-    lean_bin = lean_bio_kernel_mod.find_lean4_binary()
-    assert lean_bin is not None, "Expected Lean 4.12.0 binary in test environment for GLZ-R6-001 verification"
 
-    # Layer-2 defense-in-depth: even if static sanitization were bypassed, the 128-bit random EOF sentinel blocks exit 0 forgery.
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            lean_bio_kernel_mod,
-            "sanitize_lean_source",
-            lambda _src: {"sanitized": True, "forbidden_tokens_found": [], "structural_error": None},
-        )
-        rep_sentinel_block = verify_lean4_obligation(
-            exploit_source,
-            ["pwn_false"],
-            include_formal_bio_prelude=False,
-        )
-        assert rep_sentinel_block["lean_kernel_verified"] is False
+def _pip_argv(python: Path) -> list[str]:
+    return [
+        str(python), "-I", "-B", "-m", "pip", "--disable-pip-version-check",
+        "--no-cache-dir", "--no-input",
+    ]
 
-    genuine_source = (
-        "theorem r6_genuine_nat_comm (a b : Nat) : a + b = b + a := Nat.add_comm a b\n"
-    )
-    rep_ok = verify_lean4_obligation(
-        genuine_source,
-        ["r6_genuine_nat_comm"],
-        include_formal_bio_prelude=True,
-    )
-    assert rep_ok["lean_kernel_verified"] is True
-    assert rep_ok["sorry_free"] is True
-    assert rep_ok["execution_status"] == "software_integrity_passed"
-    assert set(rep_ok["theorem_axioms"].keys()) == {"r6_genuine_nat_comm"}
-    assert all(not k.startswith("__glzym_eof_sentinel_") for k in rep_ok["theorem_axioms"])
 
-def test_glz_r6_003_wheel_packaging_bundles_formal_bio_lean(tmp_path: Path) -> None:
-    """GLZ-R6-003 & GLZ-R8-009: Build a real .whl via pyproject_hooks (even from a 0555 read-only PKG_ROOT) and verify FormalBio.lean is packaged."""
-    src_copy = tmp_path / "src_tree"
+def test_offline_wheel_preserves_proof_bytes_and_import_origin(tmp_path: Path) -> None:
+    """Build once, inspect RECORD and check a non-editable, no-deps install from outside the tree."""
+    env = _child_environment(tmp_path)
+    other = tmp_path / "standalone"
+    other.mkdir()
+    src_copy = tmp_path / "source" / "FormalZym"
+    src_copy.parent.mkdir()
     shutil.copytree(
         PKG_ROOT,
         src_copy,
         symlinks=False,
-        ignore=shutil.ignore_patterns(
-            ".git",
-            "__pycache__",
-            ".pytest_cache",
-            "build",
-            "dist",
-            "*.egg-info",
-            "tests",
-        ),
+        ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", "build", "dist",
+                                     "*.egg-info", "tests", ".agents", "SCIENTIFIC_INTEGRITY.md"),
     )
-    for p in [src_copy, *src_copy.rglob("*")]:
-        p.chmod(p.stat().st_mode | 0o200)
+    for path in (src_copy, *src_copy.rglob("*")):
+        path.chmod(path.stat().st_mode | stat.S_IWUSR)
     wheel_out = tmp_path / "wheel_dist"
     wheel_out.mkdir()
-    caller = pyproject_hooks.BuildBackendHookCaller(
-        source_dir=str(src_copy),
-        build_backend="setuptools.build_meta",
+    result = _run(
+        [*_pip_argv(Path(sys.executable)), "wheel", "--no-index", "--no-deps",
+         "--no-build-isolation", "--wheel-dir", str(wheel_out), str(src_copy)],
+        other, env, timeout=120,
     )
-    whl_filename = caller.build_wheel(str(wheel_out))
-    whl_path = wheel_out / whl_filename
-    assert whl_path.is_file()
-    with zipfile.ZipFile(whl_path, "r") as zf:
-        members = set(zf.namelist())
-        assert "FormalZym/verification/lean/FormalBio.lean" in members
-        lean_bytes = zf.read("FormalZym/verification/lean/FormalBio.lean")
-    assert b"namespace FormalBio" in lean_bytes or len(lean_bytes) > 200
+    _process_stdout(result, "offline wheel build")
+    wheel_path, = list(wheel_out.iterdir())
+    assert wheel_path.is_file() and not wheel_path.is_symlink() and wheel_path.suffix == ".whl"
+    archived = _wheel_bytes(wheel_path)
+    # pyproject explicitly packages FormalZym, FormalZym.core and
+    # FormalZym.verification, plus verification/lean/*.lean package data.
+    expected = {
+        "FormalZym/" + source.relative_to(PKG_ROOT).as_posix(): source.read_bytes()
+        for folder in (PKG_ROOT, PKG_ROOT / "core", PKG_ROOT / "verification")
+        for source in folder.glob("*.py")
+    }
+    assert {"FormalZym/__init__.py", "FormalZym/core/__init__.py",
+            "FormalZym/verification/__init__.py"} <= set(expected)
+    for name, digest in LEAN_PROOF_ASSETS.items():
+        original = (FORMAL_BIO_PRELUDE_PATH.parent / name).read_bytes()
+        assert _sha256(original) == digest, name
+        expected[f"FormalZym/verification/lean/{name}"] = original
+    assert {name for name in archived if name.startswith("FormalZym/")} == set(expected)
+    assert all(archived[name] == body for name, body in expected.items())
+    metadata_root, = {
+        PurePosixPath(name).parent for name in archived if name.endswith(".dist-info/RECORD")
+    }
+    required_metadata = {(metadata_root / name).as_posix() for name in ("METADATA", "WHEEL", "RECORD")}
+    allowed_metadata = required_metadata | {(metadata_root / "top_level.txt").as_posix()}
+    assert required_metadata <= set(archived) - set(expected) <= allowed_metadata
 
-def test_glz_r6_006_bdna_1d_and_3d_se3_assay_window_and_helical_phase_parity() -> None:
-    """GLZ-R6-006: 1D and 3D SE(3) screeners share fail-closed assay_window and exact helical phase geometry."""
-    dom_a = DomainPortSpec(
-        domain_id="dom_a_f6",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        n_term_xyz=(0.0, 0.0, 0.0),
-        c_term_xyz=(12.0, 0.0, 0.0),
-        dna_footprint_bp=6,
-        dna_helical_phase_deg=0.0,
-        ph_range=(7.0, 8.2),
-        temp_c_range=(25.0, 45.0),
+    venv = tmp_path / "installed"
+    _process_stdout(_run(
+        [sys.executable, "-I", "-B", "-m", "venv", str(venv)], other, env, timeout=120,
+    ), "fresh install environment")
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    pristine = (
+        "import importlib.util, sys; "
+        "assert sys.prefix != sys.base_prefix and importlib.util.find_spec('FormalZym') is None"
     )
-    dom_b = DomainPortSpec(
-        domain_id="dom_b_p90",
-        family_id="dna_ligases",
-        ec_number="6.5.1.1",
-        n_term_xyz=(30.0, 0.0, 0.0),
-        c_term_xyz=(45.0, 0.0, 0.0),
-        dna_footprint_bp=6,
-        dna_helical_phase_deg=90.0,
-        ph_range=(7.0, 8.2),
-        temp_c_range=(25.0, 45.0),
+    _process_stdout(_run(
+        [str(python), "-I", "-B", "-c", pristine], other, env, timeout=30,
+    ), "pristine environment origin")
+    _process_stdout(_run(
+        [*_pip_argv(python), "install", "--no-index", "--no-deps", str(wheel_path)], other, env, timeout=90,
+    ), "offline archive installation")
+    probe = """import hashlib
+import importlib
+import importlib.metadata as md
+import importlib.resources as resources
+import json
+from pathlib import Path
+import sys
+import sysconfig
+
+assert sys.flags.isolated and sys.prefix != sys.base_prefix
+assert not any(Path.cwd().iterdir())
+assets, wheel_digest = json.loads(sys.argv[1]), sys.argv[2]
+dist = md.distribution("FormalZym")
+site_packages = Path(sysconfig.get_path("purelib")).resolve()
+assert site_packages.is_relative_to(Path(sys.prefix).resolve())
+metadata = json.loads(dist.read_text("direct_url.json"))
+assert metadata["archive_info"]["hashes"]["sha256"] == wheel_digest
+assert not metadata.get("dir_info", {}).get("editable", False)
+for item, digest in assets.items():
+    asset = (site_packages / item).resolve()
+    assert asset == site_packages / item
+    actual = asset.read_bytes()
+    assert hashlib.sha256(actual).hexdigest() == digest, item
+    if item.endswith(".py"):
+        name = item.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
+        module = importlib.import_module(name)
+        assert Path(module.__file__).resolve() == asset
+    else:
+        assert item.endswith(".lean")
+        assert resources.files("FormalZym.verification").joinpath("lean").joinpath(asset.name).read_bytes() == actual
+print("independent wheel import and byte verification")
+"""
+    completed = _run(
+        [str(python), "-I", "-B", "-W", "error", "-c", probe,
+         json.dumps({name: _sha256(body) for name, body in expected.items()}),
+         _sha256(wheel_path.read_bytes())],
+        other, env, timeout=60,
     )
-
-    disjoint_window = {"ph_range": (9.2, 9.8), "temp_c_range": (70.0, 80.0)}
-    dis_1d = screen_domain_pair_universal_fiber(dom_a, dom_b, assay_window=disjoint_window)
-    dis_3d = evaluate_se3_bdna_helical_pullback(dom_a, dom_b, assay_window=disjoint_window)
-    assert dis_1d["compatible"] is False
-    assert dis_3d["compatible"] is False
-
-    unknown_window = {"ph_range": (7.4, 7.8), "bogus_buffer_key": (1.0, 2.0)}
-    with pytest.raises(ValueError, match="invalid_assay_window_schema:unknown_keys"):
-        normalize_assay_window(unknown_window)
-    bad_1d = screen_domain_pair_universal_fiber(dom_a, dom_b, assay_window=unknown_window)
-    bad_3d = evaluate_se3_bdna_helical_pullback(dom_a, dom_b, assay_window=unknown_window)
-    assert bad_1d["compatible"] is False and bad_1d["failure_stage"] == "invalid_assay_window_schema"
-    assert bad_3d["compatible"] is False and bad_3d["failure_stage"] == "invalid_assay_window_schema"
-
-    # f_A = 6, phi_A = 0, phi_B = +90, Delta_b = 7 -> Delta_s = 13 -> (240/7)*13 mod 360 = 85.7143 -> |err| = 30/7 ~= 4.2857 <= 10
-    ok_1d = screen_domain_pair_universal_fiber(
-        dom_a,
-        dom_b,
-        bp_gap_range=(7, 7),
-        linker_residues_range=(15, 25),
-        phase_tolerance_deg=10.0,
-    )
-    ok_3d = evaluate_se3_bdna_helical_pullback(
-        dom_a,
-        dom_b,
-        bp_gap_range=(7, 7),
-        linker_residues_range=(15, 25),
-        phase_tolerance_deg=10.0,
-    )
-    assert ok_1d["compatible"] is True
-    assert ok_3d["compatible"] is True
-    assert ok_1d["phase_error_deg"] == pytest.approx(30.0 / 7.0, abs=1e-3)
-    assert ok_3d["phase_error_deg"] == pytest.approx(30.0 / 7.0, abs=1e-3)
-    assert ok_1d["phase_error_deg"] == pytest.approx(ok_3d["phase_error_deg"], abs=1e-4)
-    assert ok_1d["phase_error_deg"] <= 10.0
-
-def test_round7_se3_tandem_local_motif_screw_transform_and_1d_3d_outer_envelope() -> None:
-    """Round-7 SE(3): Tandem local motif screw transform avoids false 0 A clash and preserves 3D => 1D outer envelope."""
-    sig_1d = inspect.signature(screen_domain_pair_universal_fiber).parameters
-    sig_3d = inspect.signature(evaluate_se3_bdna_helical_pullback).parameters
-    for shared_knob in (
-        "linker_residues_range",
-        "bp_gap_range",
-        "phase_tolerance_deg",
-        "min_clearance_a",
-        "thermal_expansion_coeff",
-    ):
-        assert sig_1d[shared_knob].default == sig_3d[shared_knob].default
-
-    zf1 = DomainPortSpec(
-        domain_id="ZF1",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        n_term_xyz=(11.0, 0.0, -1.0),
-        c_term_xyz=(11.0, 0.0, 1.0),
-        dna_footprint_bp=3,
-        dna_helical_phase_deg=0.0,
-    )
-    zf2 = DomainPortSpec(
-        domain_id="ZF2",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        n_term_xyz=(11.0, 0.0, 1.0),
-        c_term_xyz=(11.0, 0.0, 3.0),
-        dna_footprint_bp=3,
-        dna_helical_phase_deg=(10 * 360.0 / 10.5) % 360.0,
+    assert _process_stdout(completed, "independent wheel import and bytes") == (
+        b"independent wheel import and byte verification\n"
     )
 
-    res_3d = evaluate_se3_bdna_helical_pullback(zf1, zf2, bp_gap_range=(7, 7))
-    res_1d = screen_domain_pair_universal_fiber(zf1, zf2, bp_gap_range=(7, 7))
-    assert res_3d["compatible"] is True
-    assert res_1d["compatible"] is True
-    assert res_3d["coordinate_frame"] == "local_bdna_motif"
-    assert res_1d["coordinate_frame"] == "local_bdna_motif"
-    assert res_3d["untranslated_local_port_distance_angstrom"] == pytest.approx(0.0, abs=1e-6)
-    assert res_3d["static_terminal_distance_angstrom"] == pytest.approx(34.0, abs=1e-3)
-    assert res_1d["terminal_distance_angstrom"] == pytest.approx(34.0, abs=1e-3)
-
-    # Long flexible linker outer-envelope relaxation invariant (linker_residues_range=(23, 28), bp_gap_range=(4, 4)):
-    # 3D compatible => 1D compatible must never invert on either global co-docked or local motif coordinates.
-    glob_a = DomainPortSpec(
-        domain_id="glob_a",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        n_term_xyz=(11.0, 0.0, 0.0),
-        c_term_xyz=(16.0, 0.0, 0.0),
-        dna_footprint_bp=3,
-        dna_helical_phase_deg=0.0,
-    )
-    glob_b = DomainPortSpec(
-        domain_id="glob_b",
-        family_id="dna_ligases",
-        ec_number="6.5.1.1",
-        n_term_xyz=(23.0, 0.0, 0.0),
-        c_term_xyz=(31.0, 0.0, 0.0),
-        dna_footprint_bp=3,
-        dna_helical_phase_deg=(7 * 360.0 / 10.5) % 360.0,
-    )
-    zf2_step7 = DomainPortSpec(
-        domain_id="ZF2_step7",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        n_term_xyz=(11.0, 0.0, 1.0),
-        c_term_xyz=(11.0, 0.0, 3.0),
-        dna_footprint_bp=3,
-        dna_helical_phase_deg=(7 * 360.0 / 10.5) % 360.0,
-    )
-    for da, db, expect_3d_sat in ((glob_a, glob_b, True), (zf1, zf2_step7, True), (zf1, zf2, False)):
-        r3 = evaluate_se3_bdna_helical_pullback(
-            da, db, linker_residues_range=(23, 28), bp_gap_range=(4, 4)
-        )
-        r1 = screen_domain_pair_universal_fiber(
-            da, db, linker_residues_range=(23, 28), bp_gap_range=(4, 4)
-        )
-        assert r3["compatible"] is expect_3d_sat
-        assert not (r3["compatible"] and not r1["compatible"])
-
-def test_round7_conformal_cascade_substrate_conditioned_mm_flux_and_marginal_bonferroni() -> None:
-    """Round-7 Conformal Cascade: Substrate-conditioned MM steady-state flux & separate_marginal 2-param Bonferroni."""
-    s0 = DNAEndChemistryState("lesion_dsDNA", "intact_5p", "intact_3p", "uracil")
-    s1 = DNAEndChemistryState("ap_site_dsDNA", "intact_5p", "intact_3p", "abasic")
-    s2 = DNAEndChemistryState("gapped_dsDNA", "drp_5p", "oh_3p", "none")
-
-    e1 = ConformalEnzymeEnvelope(
-        name="UDG",
-        substrate=s0,
-        product=s1,
-        vmax_lo_um_s=10.0,
-        vmax_hi_um_s=12.0,
-        km_lo_um=50.0,
-        km_hi_um=100.0,
-        alpha=0.05,
-        delta_g_kcal_mol=-4.5,
-        family_id="dna_repair_glycosylases",
-        ec_number="3.2.2.27",
-    )
-    e2 = ConformalEnzymeEnvelope(
-        name="APE1",
-        substrate=s1,
-        product=s2,
-        vmax_lo_um_s=36.0,
-        vmax_hi_um_s=45.0,
-        km_lo_um=0.5,
-        km_hi_um=1.5,
-        alpha=0.05,
-        delta_g_kcal_mol=-5.0,
-        family_id="nucleases_dnase",
-        ec_number="3.1.25.1",
-    )
-
-    rep = compose_conformal_kinetic_cascade(
-        [e1, e2],
-        initial_substrate_um=10.0,
-        calibration_mode="separate_marginal",
-        verify_with_lean=True,
-    )
-    assert rep["verified"] is True
-    assert rep["lean_kernel_verified"] is True
-    assert rep["z3_verified"] is True
-    assert rep["execution_status"] == "software_integrity_passed"
-    assert rep["steady_state_flux_lower_bound_um_s"] == pytest.approx(100.0 / 110.0, rel=1e-5)
-    assert rep["saturating_vmax_capacity_lower_bound_um_s"] == pytest.approx(10.0)
-    assert rep["flux_lower_bound_regime"] == "substrate_conditioned_michaelis_menten"
-    assert rep["calibration_mode"] == "separate_marginal"
-    assert rep["joint_conformal_confidence_lower_bound"] == pytest.approx(0.80)
 
 def test_split_conformal_1ulp_outward_rounding_and_rank_floor() -> None:
     for alpha, min_n in ((0.10, 9), (0.05, 19)):
-        cal = ConditionAwareConformalKinetics(alpha=alpha)
+        cal = Conformal(alpha=alpha)
         assert (1.0 / 49.0) * 49.0 < 1.0
         cal.predict_point_and_sigma = lambda _: (0.0, 49.0)  # type: ignore[method-assign]
-        rows = [{"measured_log10_kcat": 1.0 if i % 2 == 0 else -1.0} for i in range(min_n)]
+        rows = [{"measured": 1.0 if i % 2 == 0 else -1.0} for i in range(min_n)]
         for small_n in range(2, min_n):
             with pytest.raises(ValueError, match="Insufficient calibration data"):
                 cal.fit_calibration(rows[:small_n])
@@ -1018,52 +743,62 @@ def test_split_conformal_1ulp_outward_rounding_and_rank_floor() -> None:
         fit = cal.fit_calibration(rows)
         assert fit["order_statistic_rank"] == min_n
         iv = cal.predict_interval({})
-        assert iv["lower_log10_kcat"] <= -1.0 and 1.0 <= iv["upper_log10_kcat"]
+        assert iv["lower"] <= -1.0 and 1.0 <= iv["upper"]
         assert cal.evaluate_coverage(rows)["empirical_coverage"] == 1.0
 
-def test_connection_screen_thermal_compression_clash_and_z3_vs_fraction_parity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    dom_a = DomainPortSpec(
-        domain_id="dom_a",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        c_term_xyz=(0.0, 0.0, 0.0),
-        dna_footprint_bp=6,
-        dna_helical_phase_deg=0.0,
-        temp_c_range=(25.0, 45.0),
-    )
-    dom_clash = DomainPortSpec(
-        domain_id="dom_clash",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        role="dna_binding",
-        n_term_xyz=(4.7, 0.0, 0.0),
-        dna_footprint_bp=5,
-        dna_helical_phase_deg=10.0,
-        temp_c_range=(25.0, 45.0),
-    )
-    dom_ok = DomainPortSpec(
-        domain_id="dom_ok",
-        family_id="nucleases_dnase",
-        ec_number="3.1.21.1",
-        role="dna_binding",
-        n_term_xyz=(32.0, 0.0, 0.0),
-        dna_footprint_bp=5,
-        dna_helical_phase_deg=10.0,
-        temp_c_range=(25.0, 45.0),
-    )
-    window = {"temp_c_range": (25.0, 45.0), "ph_range": (7.0, 8.0)}
 
-    z3_unsat = screen_domain_pair_universal_fiber(dom_a, dom_clash, assay_window=window)
-    z3_sat = screen_domain_pair_universal_fiber(dom_a, dom_ok, assay_window=window)
-    assert z3_unsat["solver_backend"] == "z3_universal_fiber"
-    assert z3_sat["solver_backend"] == "z3_universal_fiber"
+def test_conformal_metrics_remain_finite_when_naive_squares_and_sums_overflow() -> None:
+    cal = Conformal(alpha=0.5, min_sigma=1.0)
+    fit = cal.fit_calibration([{"basal": 0.0, "measured": 0.0}] * 2)
+    assert fit["q_hat"] == 0.0
 
-    monkeypatch.setitem(sys.modules, "z3", None)
-    frac_unsat = screen_domain_pair_universal_fiber(dom_a, dom_clash, assay_window=window)
-    frac_sat = screen_domain_pair_universal_fiber(dom_a, dom_ok, assay_window=window)
-    assert frac_unsat["solver_backend"] == "fraction_universal_fiber"
-    assert frac_sat["solver_backend"] == "fraction_universal_fiber"
-    assert z3_unsat["compatible"] == frac_unsat["compatible"] is False
-    assert z3_sat["compatible"] == frac_sat["compatible"] is True
+    result = cal.evaluate_coverage([{"basal": 0.0, "measured": 1e308}] * 2)
+    assert result["mae"] == 1e308
+    assert result["rmse"] == 1e308
+    assert math.isfinite(result["mean_interval_width"])
+
+    with pytest.raises(ValueError, match="MAE"):
+        cal.evaluate_coverage([{"basal": -1e308, "measured": 1e308}] * 2)
+
+    max_f = math.nextafter(math.inf, 0.0)
+    tiny = math.ldexp(math.ulp(max_f), -3)
+    assert max_f + tiny == max_f
+    with pytest.raises(ValueError, match="MAE"):
+        cal.evaluate_coverage([{"basal": -tiny, "measured": max_f}])
+
+    residuals = [{"basal": 0.0, "measured": math.nextafter(0.0, math.inf)}]
+    residuals += [{"basal": 0.0, "measured": 0.0}] * 4
+    with pytest.raises(ValueError, match="underflow"):
+        cal.evaluate_coverage(residuals)
+
+    custom = Conformal(alpha=0.5)
+    custom.predict_point_and_sigma = lambda _: (0.0, 49.0)
+    sample = [{"measured": -1.0}, {"measured": 1.0}]
+    assert custom.fit_calibration(sample)["nominal_coverage"] is None
+    empirical = custom.evaluate_coverage(sample)
+    assert empirical["empirical_coverage"] == 1.0
+    assert empirical["nominal_coverage"] is None
+    assert empirical["coverage_calibration_error"] is None
+
+
+def test_conformal_scaled_residual_is_finite_despite_raw_subtraction_overflow() -> None:
+    cal = Conformal(alpha=0.5, min_sigma=1.0)
+    record = {"basal": -1e308, "measured": 1e308, "std": 1e308}
+    result = cal.fit_calibration([record, record])
+    assert result["q_hat"] == 2.0
+    interval = cal.predict_interval({"basal": 0.0, "std": 1.0})
+    assert interval["lower"] <= -2.0 <= 2.0 <= interval["upper"]
+
+
+@pytest.mark.parametrize("attribute,value", [("q_hat", 0.0), ("min_sigma", 2.0), ("alpha", 0.25)])
+def test_conformal_does_not_report_coverage_after_fitted_state_changes(attribute, value) -> None:
+    cal = Conformal(alpha=0.5, min_sigma=1.0)
+    records = [{"basal": 0.0, "measured": 2.0}] * 2
+    assert cal.fit_calibration(records)["q_hat"] == 2.0
+    assert cal.predict_interval({"basal": 0.0})["nominal_coverage"] == 0.5
+
+    setattr(cal, attribute, value)
+    with pytest.raises(ValueError, match="refit"):
+        cal.predict_interval({"basal": 0.0})
+    with pytest.raises(ValueError, match="refit"):
+        cal.evaluate_coverage(records)
