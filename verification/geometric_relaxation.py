@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 import math
+from operator import add, ge, gt, le, mul
 from typing import Any, Dict, Sequence, Tuple
 
 from FormalZym.core.enzymology import _ExactReportLimit, _fraction_report_text
@@ -19,6 +20,7 @@ from FormalZym.verification.categorical_diagrams import (
     _q,
     _status,
     _z3_affine_value,
+    _z3_query_call,
     _z3_has_counterexample,
 )
 
@@ -71,13 +73,22 @@ def _box_solver(coefficients: Tuple[Fraction, ...], r: Fraction, upper: Fraction
         if exc.name != "z3":
             raise
         return "unavailable"
-    variables = [z3.Real(f"coordinate_{i}") for i in range(len(coefficients))]
-    constraints = [relation for x in variables
-                   for relation in (x >= _z3_affine_value(z3, -r), x <= _z3_affine_value(z3, r))]
+    variables = [_z3_query_call(z3, "premise.symbol", z3.Real, f"coordinate_{i}")
+                 for i in range(len(coefficients))]
+    constraints = []
+    for variable in variables:
+        low, high = _z3_affine_value(z3, -r), _z3_affine_value(z3, r)
+        constraints.extend((_z3_query_call(z3, "premise.bounds", ge, variable, low),
+                            _z3_query_call(z3, "premise.bounds", le, variable, high)))
     solver = _nonempty_z3_premise(z3, constraints)
-    expression = sum((_z3_affine_value(z3, c) * x for c, x in zip(coefficients, variables)),
-                     _z3_affine_value(z3, Fraction(0)))
-    violated = _z3_has_counterexample(z3, solver, expression > _z3_affine_value(z3, upper))
+    expression = _z3_affine_value(z3, Fraction(0))
+    for c, variable in zip(coefficients, variables):
+        coefficient = _z3_affine_value(z3, c)
+        term = _z3_query_call(z3, "implication.expression", mul, coefficient, variable)
+        expression = _z3_query_call(z3, "implication.expression", add, expression, term)
+    bound = _z3_affine_value(z3, upper)
+    violation = _z3_query_call(z3, "implication.violation", gt, expression, bound)
+    violated = _z3_has_counterexample(z3, solver, violation)
     return "sat" if violated else "unsat"
 
 

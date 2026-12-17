@@ -21,6 +21,7 @@ from functools import wraps
 import math
 import re
 from types import MappingProxyType
+from operator import add, ge, gt, le, lt, mul
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 from FormalZym.core.enzymology import _ExactReportLimit, _fraction_report_text
@@ -738,21 +739,27 @@ def _z3_box_check(dom: TypedInterfaceObject, steps: Tuple[_Step, ...]) -> bool:
         if exc.name != "z3":
             raise
         return False
-    variables = {q.name: z3.Real(f"x_{i}") for i, q in enumerate(dom.quantities)}
+    variables = {q.name: _z3_query_call(z3, "premise.symbol", z3.Real, f"x_{i}")
+                 for i, q in enumerate(dom.quantities)}
     constraints = []
     for q in dom.quantities:
         var = variables[q.name]
-        constraints.extend((var >= _z3_affine_value(z3, q.lower),
-                            var <= _z3_affine_value(z3, q.upper)))
+        low, high = _z3_affine_value(z3, q.lower), _z3_affine_value(z3, q.upper)
+        constraints.extend((_z3_query_call(z3, "premise.bounds", ge, var, low),
+                            _z3_query_call(z3, "premise.bounds", le, var, high)))
     solver = _nonempty_z3_premise(z3, constraints)
     for step in steps:
         for q in step.target.quantities:
             bias, coeffs = step.mapping[q.name]
             expr = _z3_affine_value(z3, bias)
             for k, c in coeffs.items():
-                expr = expr + _z3_affine_value(z3, c) * variables[k]
-            violation = z3.Or(expr < _z3_affine_value(z3, q.lower),
-                              expr > _z3_affine_value(z3, q.upper))
+                coefficient, variable = _z3_affine_value(z3, c), variables[k]
+                term = _z3_query_call(z3, "implication.expression", mul, coefficient, variable)
+                expr = _z3_query_call(z3, "implication.expression", add, expr, term)
+            low, high = _z3_affine_value(z3, q.lower), _z3_affine_value(z3, q.upper)
+            below = _z3_query_call(z3, "implication.violation", lt, expr, low)
+            above = _z3_query_call(z3, "implication.violation", gt, expr, high)
+            violation = _z3_query_call(z3, "implication.violation", z3.Or, below, above)
             if _z3_has_counterexample(z3, solver, violation):
                 raise _AffineSolverInconclusive("symbolic_backend_disagreement")
     return True
@@ -1188,6 +1195,7 @@ def compose_sequential(
                         and ("observation_stage" in check or reason in {
                             "exact_report_representation_limit", "symbolic_exact_encoding_limit",
                             "symbolic_backend_query_failed",
+                            "z3_premise_unknown", "z3_implication_unknown",
                         })):
                     trace.error, trace.report = error, check
                 raise error
