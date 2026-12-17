@@ -21,7 +21,7 @@ from functools import wraps
 import math
 import re
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 from FormalZym.core.enzymology import _ExactReportLimit, _fraction_report_text
 from FormalZym.verification.lean_bio_kernel import _to_exact_fraction
@@ -91,27 +91,29 @@ class _UnreadableMapping(ValueError):
     """An explicitly declared key cannot be observed."""
 
 
-def _indexed_values(
-    mapping: Mapping[str, Any], keys: Tuple[str, ...],
-) -> Iterator[Tuple[str, Any]]:
-    for key in keys:
-        try:
-            value = mapping[key]
-        except (_InvalidPredicateResult, _ExactReportLimit, CancelledError):
+def _indexed_value(mapping: Mapping[str, Any], key: str) -> Any:
+    """Read one value, preserving exceptions actually observed by the reporting boundary."""
+    try:
+        return mapping[key]
+    except (_InvalidPredicateResult, _ExactReportLimit, CancelledError):
+        raise
+    except Exception as exc:
+        if _tracked_exception(exc):
+            # Re-raise the original outside a generator. Otherwise Python
+            # replaces StopIteration and loses the recorded object identity.
             raise
-        except Exception as exc:
-            if _tracked_exception(exc):
-                raise
-            raise _UnreadableMapping from exc
-        yield key, value
+        raise _UnreadableMapping from exc
 
 
 def _read_mapping_once(mapping: Mapping[str, Any], keys: Tuple[str, ...]) -> Optional[Dict[str, Any]]:
     """Read the indexed values, not an alternate items/keys/storage view."""
+    snapshot: Dict[str, Any] = {}
     try:
-        return dict(_indexed_values(mapping, keys))
+        for key in keys:
+            snapshot[key] = _indexed_value(mapping, key)
     except _UnreadableMapping:
         return None
+    return snapshot
 
 
 def _point_record(point: Dict[str, Any]) -> Dict[str, Any]:
@@ -397,7 +399,9 @@ class TypedInterfaceObject:
             for pt in probes:
                 aligned = _rename_state_by_position(pt, self, target)
                 if not target.contains(aligned, tol=eps):
-                    return False, f"codomain_exceeds_next_domain:target_invariant_violated_at_{aligned}", False
+                    # This three-tuple reports the sampled rejection, not the
+                    # point itself. Exact rationals need no text representation here.
+                    return False, "codomain_exceeds_next_domain:target_invariant_violated_at_sample", False
             return True, None, False
         return True, None, self.invariant_fn is None and eps == 0
 
@@ -535,7 +539,8 @@ def _normal_map(
         raise ValueError("Affine output keys must be native strings and match the continuous codomain.")
     norm: Dict[str, _Form] = {}
     try:
-        for key, (bias, coeffs) in _indexed_values(spec, output_keys):
+        for key in output_keys:
+            bias, coeffs = _indexed_value(spec, key)
             # Freeze each form before reading the next output. A mapping may
             # otherwise reuse and overwrite a returned coefficient buffer.
             input_keys = _explicit_mapping_keys(coeffs)
@@ -580,10 +585,14 @@ class _RationalProgram:
     def __post_init__(self) -> None:
         if not self.steps:
             raise ValueError("A rational program requires a terminal map.")
-        object.__setattr__(self, "steps", tuple(
-            _Step(step.target, _normal_map(self.dom, step.target, step.mapping, complete=True))
-            for step in self.steps
-        ))
+        normalized: List[_Step] = []
+        # Ordered lazy reads must not cross a generator boundary that can
+        # replace an observed StopIteration before it reaches the reporter.
+        for step in self.steps:
+            normalized.append(_Step(
+                step.target, _normal_map(self.dom, step.target, step.mapping, complete=True),
+            ))
+        object.__setattr__(self, "steps", tuple(normalized))
         routing_keys = _explicit_mapping_keys(self.routing)
         wiring = None if routing_keys is None else _read_mapping_once(self.routing, routing_keys)
         if wiring is None or any(type(src) is not str for src in wiring.values()):
