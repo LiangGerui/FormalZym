@@ -44,6 +44,30 @@ def _status(report, success=True):
         assert report[key] is False
 
 
+def _assert_refuted(report, reason, scope):
+    _status(report)
+    assert report["verdict"] == "refuted"
+    assert report["reason"] == reason
+    assert report["proof_scope"] == scope
+    for key in (
+        "verified", "admissible", "commutes", "bounded_affine_domain_verified",
+        "bounded_affine_commutativity_verified", "equality_verified",
+        "path_domains_verified", "z3_universal_proof", "z3_proved",
+    ):
+        assert report[key] is False
+
+
+def _assert_inconclusive_diagram(report, *, completed=False):
+    _status(report, success=completed)
+    assert report["verdict"] == "inconclusive"
+    for key in (
+        "verified", "admissible", "commutes", "bounded_affine_domain_verified",
+        "bounded_affine_commutativity_verified", "equality_verified",
+        "path_domains_verified", "z3_universal_proof", "z3_proved",
+    ):
+        assert report[key] is False
+
+
 @pytest.mark.parametrize("side", ["upper", "lower"])
 def test_integer_seam_at_binary64_rounding_boundary(side):
     n = 2**53
@@ -134,7 +158,7 @@ def test_unbounded_box_witness_and_grid_interpolation_are_not_arbitrary():
     domain, target = _box(20, math.inf), _box(0, 1000)
     assert all(domain.contains(p, tol=0) for p in domain.sample_admissible_grid())
     report = _map(domain, target, 0, 1).verify_domain_admissibility()
-    _status(report, success=False)
+    _assert_refuted(report, "verified_image_violation", "original_domain_witness")
     witness = report["counterexample"]
     assert domain.contains(witness, tol=0) and not target.contains(witness, tol=0)
     assert Fraction(witness["x"]) > 1000
@@ -146,13 +170,14 @@ def test_unbounded_box_witness_and_grid_interpolation_are_not_arbitrary():
 def test_box_violation_must_also_violate_the_original_constraints():
     restricted, target = _box(0, 1, lambda p: p["x"] <= Fraction(1, 2)), _box(0, 1)
     report = _map(restricted, target, 0, 2).verify_domain_admissibility()
-    _status(report, success=False)
+    _assert_inconclusive_diagram(report, completed=True)
     assert report["reason"] == "relaxation_inconclusive"
     assert "counterexample" not in report and report["sample_checks_passed"]
     # Empty sample set need not mean empty domain.
     thin = _box(0, 1, lambda p: p["x"] == Fraction(1, 7))
     missing = identity_morphism(thin).verify_domain_admissibility()
     assert thin.contains({"x": Fraction(1, 7)}, tol=0)
+    _assert_inconclusive_diagram(missing, completed=True)
     assert missing["reason"] == "no_admissible_sample" and "counterexample" not in missing
 
 
@@ -168,7 +193,7 @@ def test_terminal_difference_tolerance_is_not_equality_or_a_domain_proof():
     assert report["commutes"] and not report["equality_verified"]
     assert report["max_discrepancy_exact"] == "1/1000000000"
     failure = verify_diagram_commutativity(a, b, tol=0)
-    _status(failure, success=False)
+    _assert_refuted(failure, "exact_rational_difference_exceeds_tolerance", "represented_terminal_difference")
     assert failure["discrepancy_exact"] == "1/1000000000"
 
 
@@ -178,7 +203,7 @@ def test_matching_samples_are_not_general_category_axioms_or_callback_proofs():
                                   affine_bounds={"x": (0, {"x": 1})})
     report = verify_associativity_and_identity(path, path, path)
     _status(report)
-    assert report["instance_checks_passed"]
+    assert report["verdict"] == "verified" and report["instance_checks_passed"]
     assert not report["instance_equalities_verified"] and not report["category_axioms_verified"]
     assert report["associativity"]["proof_scope"] == "finite_grid_check"
 
@@ -266,7 +291,7 @@ def test_sample_admissibility_never_uses_approximation_to_approve_an_invalid_cal
     with pytest.raises(ValueError):
         callback({"x": 0})
     sampled = callback.verify_domain_admissibility()
-    _status(sampled, success=False)
+    _assert_refuted(sampled, "invalid_sample_image", "finite_grid_check")
     assert not sampled["admissible"] and sampled["within_requested_tolerance"]
     with pytest.raises(ValueError, match="admissibility"):
         compose_sequential(callback, identity_morphism(unit))
@@ -285,7 +310,7 @@ def test_structural_wiring_preserves_types_even_without_a_predicate():
 def test_counterexample_keeps_a_predicate_sensitive_rational_representation():
     domain = _box(0, "1/7", lambda p: type(p["x"]) is Fraction)
     result = _map(domain, _box(0, 0), 0, 1).verify_domain_admissibility()
-    _status(result, success=False)
+    _assert_refuted(result, "verified_image_violation", "original_domain_witness")
     assert domain.contains(result["counterexample"], tol=0)
     assert result["counterexample"] == {"x": Fraction(1, 7)}
 
@@ -323,7 +348,7 @@ def test_mixed_tensor_projection_cannot_hide_a_failed_calculated_prefix():
     product = identity_morphism(unit) @ excursion
     projected = compose_sequential(product, project_morphism(unit, unit), verify_admissibility=False)
     result = projected.verify_domain_admissibility()
-    _status(result, success=False)
+    _assert_refuted(result, "verified_image_violation", "original_domain_witness")
     assert result["failed_output_wire"] == "R.x"
     assert result["failed_prefix_index"] == 2
     assert result["failed_value_exact"] == "100000001/100000000"
@@ -337,7 +362,7 @@ def test_terminal_comparison_requires_explicit_exact_key_sets(malformed, side):
     valid = _map(unit, unit, 0)
     paths = (invalid, valid) if side == "left" else (valid, invalid)
     report = verify_diagram_commutativity(*paths)
-    _status(report, success=False)
+    _assert_inconclusive_diagram(report)
     assert report["reason"] == "invalid_terminal_shape" and report["failed_path"] == side
     assert not report["commutes"] and not report["path_domains_verified"]
     assert not report["equality_verified"]
@@ -358,7 +383,7 @@ def test_candidate_extremum_and_failure_on_a_different_wire_are_not_conflated():
         "pair map", restricted, output, {"a": (0, {"x": 3}), "b": (2, {})}
     )
     result = path.verify_domain_admissibility()
-    _status(result, success=False)
+    _assert_refuted(result, "verified_image_violation", "original_domain_witness")
     assert result["candidate_bound"] == {
         "prefix_index": 1, "target": "pair", "output_wire": "b",
         "direction": "max", "value_exact": "2", "unbounded": False,
@@ -379,8 +404,9 @@ def test_boundary_mismatch_and_solver_unknown_keep_failure_flags():
         solver.return_value.check.return_value = z3.unknown
         solver.return_value.reason_unknown.return_value = "test interruption"
         unknown = verify_diagram_commutativity(path, path)
+    assert unknown["reason"] == "z3_premise_unknown"
     for result in (incompatible, unknown):
-        _status(result, success=False)
+        _assert_inconclusive_diagram(result)
         assert not result["commutes"] and not result["path_domains_verified"]
         assert not result["equality_verified"]
 
@@ -404,10 +430,11 @@ def test_public_results_tensor_and_comparison_capture_shared_storage(left_value,
     assert first is not second and first is not shared and second is not shared
     assert (left @ right)({"L.x": 0, "R.x": 1}) == {"L.x": left_value, "R.x": right_value}
     report = verify_diagram_commutativity(left, right, tol=0)
-    _status(report, success=left_value == right_value)
+    _status(report)
     assert report["commutes"] is (left_value == right_value)
     assert not report["equality_verified"] and not report["path_domains_verified"]
     if left_value != right_value:
+        _assert_refuted(report, "numeric_discrepancy_exceeds_tolerance", "no_symbolic_conclusion")
         assert report["reason"] == "numeric_discrepancy_exceeds_tolerance"
         assert report["discrepancy_exact"] == "1"
     tolerated = verify_diagram_commutativity(left, right, tol=1)
@@ -443,6 +470,7 @@ def test_terminal_snapshot_rejects_missing_output_before_another_writer_can_supp
     left = CategoricalLawMorphism("empty", unit, unit, lambda _: cache)
     right = CategoricalLawMorphism("fill", unit, unit, write)
     report = verify_diagram_commutativity(left, right, tol=0)
+    _assert_inconclusive_diagram(report)
     assert report["reason"] == "invalid_terminal_shape" and report["failed_path"] == "left"
     assert not report["commutes"] and not writes
     with pytest.raises(ValueError, match="Image"):
@@ -463,6 +491,7 @@ def test_reused_discrete_buffer_must_not_mask_a_difference():
     left = CategoricalLawMorphism("a", source, destination, lambda _: write("a"))
     right = CategoricalLawMorphism("b", source, destination, lambda _: write("b"))
     report = verify_diagram_commutativity(left, right)
+    _assert_refuted(report, "discrete_mismatch", "no_symbolic_conclusion")
     assert not report["commutes"] and report["reason"] == "discrete_mismatch"
     assert (left @ right)({"L.x": 0, "R.x": 1}) == {"L.flag": "a", "R.flag": "b"}
 
@@ -488,7 +517,7 @@ def test_bad_predicate_is_not_true_or_a_grid_point_to_silently_skip(invalid):
         verify_diagram_commutativity(path, path),
         verify_diagram_commutativity(identity_morphism(unit), path),
     ):
-        _status(report, success=False)
+        _assert_inconclusive_diagram(report)
         assert report["reason"] == "invalid_predicate_result"
         assert not report["verified"] and not report["admissible"] and not report["commutes"]
         assert not report["bounded_affine_domain_verified"] and not report["equality_verified"]
@@ -531,7 +560,7 @@ def test_nested_callback_keeps_the_invalid_predicate_reason(with_hint):
         outer.verify_domain_admissibility(),
         verify_diagram_commutativity(outer, identity_morphism(unit)),
     ):
-        _status(result, success=False)
+        _assert_inconclusive_diagram(result)
         assert result["reason"] == "invalid_predicate_result"
         assert not result["admissible"] and not result["commutes"]
 
@@ -556,7 +585,7 @@ def _extended_box(extension):
 
 
 def _assert_rejected_extension(report, reason):
-    _status(report, success=False)
+    _assert_inconclusive_diagram(report)
     assert report["reason"] == reason and report["proof_scope"] == "no_symbolic_conclusion"
     assert not any(report[key] for key in (
         "verified", "admissible", "commutes", "bounded_affine_domain_verified",
@@ -848,7 +877,7 @@ def test_public_callback_paths_use_the_same_single_explicit_view(entry):
         assert report["proof_scope"] == "finite_grid_check" and not report["bounded_affine_domain_verified"]
     elif entry == "witness":
         report = path.verify_domain_admissibility(grid_points_per_dim=1)
-        _status(report, success=False)
+        _assert_refuted(report, "verified_image_violation", "original_domain_witness")
         assert report["reason"] == "verified_image_violation"
         assert report["proof_scope"] == "original_domain_witness" and source.contains(report["counterexample"], tol=0)
         assert report["failed_image"] == {"y": observed} and report["failed_value"] == observed
@@ -868,7 +897,7 @@ def test_grid_requested_tolerance_checks_the_same_observed_output():
     view = _ExplicitWireView({"y": Fraction(3, 2)}, reread=3)
     path = CategoricalLawMorphism("loose diagnostic", source, target, lambda _: view)
     report = path.verify_domain_admissibility(grid_points_per_dim=1, tol=1)
-    _status(report, success=False)
+    _assert_refuted(report, "invalid_sample_image", "finite_grid_check")
     assert not report["admissible"] and report["within_requested_tolerance"]
     assert view.key_passes == 1 and view.reads == ["y"]
 
@@ -889,12 +918,12 @@ def test_public_callback_paths_fail_closed_on_an_invalid_explicit_view(shape, en
             path({"x": Fraction(1, 2)})
     elif entry == "terminal":
         report = verify_diagram_commutativity(path, _map(source, target, 0), tol=0, grid_points_per_dim=1)
-        _status(report, success=False)
+        _assert_inconclusive_diagram(report)
         assert report["reason"] == "invalid_terminal_shape" and report["failed_path"] == "left"
         assert not report["commutes"] and not report["path_domains_verified"]
     else:
         report = path.verify_domain_admissibility(grid_points_per_dim=1)
-        _status(report, success=False)
+        _assert_inconclusive_diagram(report)
         assert report["reason"] in {"invalid_sample_image", "invalid_callback_image"}
         assert not report["admissible"] and "counterexample" not in report
     assert view.key_passes == 1
@@ -919,7 +948,7 @@ def test_mapping_proxy_aliases_are_frozen_before_the_other_factor_updates():
     assert kept == {"y": Fraction(1, 3)}
     assert (left @ right)({"L.x": 0, "R.x": 1}) == {"L.y": Fraction(1, 3), "R.y": Fraction(2, 3)}
     report = verify_diagram_commutativity(left, right, tol=0, grid_points_per_dim=1)
-    _status(report, success=False)
+    _assert_refuted(report, "numeric_discrepancy_exceeds_tolerance", "no_symbolic_conclusion")
     assert not report["commutes"] and not report["path_domains_verified"]
     assert report["discrepancy_exact"] == "1/3"
 
@@ -953,11 +982,15 @@ def test_callback_dict_subclass_uses_its_indexed_view_not_its_backing_storage(st
         with pytest.raises(ValueError):
             path({"x": 0})
     report = path.verify_domain_admissibility(grid_points_per_dim=1)
-    _status(report, success=accepted)
     assert report["admissible"] is accepted
     comparison = verify_diagram_commutativity(path, _map(source, target, 1), tol=0, grid_points_per_dim=1)
-    _status(comparison, success=accepted)
     assert comparison["commutes"] is accepted and not comparison["path_domains_verified"]
+    if accepted:
+        _status(report)
+        _status(comparison)
+    else:
+        _assert_refuted(report, "invalid_sample_image", "finite_grid_check")
+        _assert_refuted(comparison, "numeric_discrepancy_exceeds_tolerance", "no_symbolic_conclusion")
     assert len(returned) == 3
     assert all(dict.__getitem__(value, "y") == stored and value.lookups == ["y"] for value in returned)
 
@@ -1025,7 +1058,7 @@ def test_lazy_mapping_distinguishes_predicate_failure_from_unreadable_image(phas
         left, right = (path, reference) if entry == "terminal-left" else (reference, path)
         result = verify_diagram_commutativity(left, right, tol=0, grid_points_per_dim=1)
         ordinary_reason = "invalid_terminal_shape"
-    _status(result, success=False)
+    _assert_inconclusive_diagram(result)
     assert result["reason"] == ("invalid_predicate_result" if kind == "predicate" else ordinary_reason)
     assert not result["admissible"] and not result["commutes"] and not result["equality_verified"]
     assert not result["bounded_affine_domain_verified"] and "counterexample" not in result
@@ -1048,3 +1081,141 @@ def test_affine_lazy_views_do_not_erase_predicate_contract_failure(phase, kind, 
         CategoricalLawMorphism.from_exact_affine("lazy coefficients", unit, unit, spec)
     assert ("Python bool" in str(captured.value)) is (kind == "predicate")
     assert view.key_passes == 1 and view.reads == (["x"] if phase == "value" else [])
+
+
+def test_exact_q_half_difference_is_a_completed_refutation_at_tight_tolerance():
+    source, target = _box(0, 1, name="q"), _box(0, 1, name="v")
+    left = _map(source, target, Fraction(1, 6), Fraction(1, 3))
+    right = _map(source, target, Fraction(11, 48), Fraction(1, 3))
+
+    loose = verify_diagram_commutativity(left, right, tol=Fraction(1, 8))
+    _status(loose)
+    assert loose["verdict"] == "verified" and loose["commutes"]
+    assert loose["max_discrepancy_exact"] == "1/16"
+    assert not loose["equality_verified"] and not loose["path_domains_verified"]
+
+    with patch.object(z3, "Solver", side_effect=AssertionError("witness is exact before the solver")) as solver:
+        tight = verify_diagram_commutativity(left, right, tol=Fraction(1, 32))
+    solver.assert_not_called()
+    _assert_refuted(tight, "exact_rational_difference_exceeds_tolerance", "represented_terminal_difference")
+    assert tight["tested_tolerance_exact"] == "1/32"
+    assert tight["discrepancy_exact"] == "1/16" and tight["failed_output_wire"] == "v"
+    witness = tight["counterexample"]
+    assert witness == {"q": Fraction(1, 2)} and source.contains(witness, tol=0)
+    assert left(witness) == {"v": Fraction(1, 3)}
+    assert right(witness) == {"v": Fraction(19, 48)}
+
+
+@pytest.mark.parametrize("kind", ["scalar", "discrete"])
+def test_finite_refutation_replays_a_valid_sample_but_makes_no_path_proof(kind):
+    half = Fraction(1, 2)
+    source = _box(0, 1, lambda state: state["x"] == half)
+    if kind == "scalar":
+        target = _box(0, 1, name="v")
+        a, b = Fraction(1, 3), Fraction(2, 3)
+        reason = "numeric_discrepancy_exceeds_tolerance"
+    else:
+        label = QuantitySpec("v", "1", kind="discrete_topology", allowed_discrete=("a", "b"))
+        target = TypedInterfaceObject("labels", (label,))
+        a, b = "a", "b"
+        reason = "discrete_mismatch"
+    left = CategoricalLawMorphism("left observation", source, target, lambda _: {"v": a})
+    right = CategoricalLawMorphism("right observation", source, target, lambda _: {"v": b})
+
+    report = verify_diagram_commutativity(left, right, tol=0, grid_points_per_dim=1)
+    _assert_refuted(report, reason, "no_symbolic_conclusion")
+    sample = report["sample"]
+    assert sample == {"x": half} and source.contains(sample, tol=0)
+    assert left(sample) == {"v": a} and right(sample) == {"v": b}
+    if kind == "scalar":
+        assert report["discrepancy_exact"] == "1/3"
+
+
+@pytest.mark.parametrize("kind", ["scalar", "discrete"])
+@pytest.mark.parametrize("use_hint", [False, True])
+def test_an_early_difference_cannot_hide_a_malformed_later_coordinate(kind, use_hint):
+    source = _box(0, 1)
+    first = QuantitySpec("first", "1", 0, 1)
+    last = (QuantitySpec("last", "1", 0, 1) if kind == "scalar" else
+            QuantitySpec("last", "1", kind="discrete_topology", allowed_discrete=("a", "b")))
+    target = TypedInterfaceObject("output pair", (first, last))
+    hint = {"first": (2, {})} if use_hint else None
+    bad = CategoricalLawMorphism(
+        "malformed second coordinate", source, target,
+        lambda _: {"first": 2, "last": False}, affine_bounds=hint,
+    )
+    good = CategoricalLawMorphism(
+        "valid pair", source, target,
+        lambda _: {"first": 0, "last": 0 if kind == "scalar" else "a"},
+    )
+    for report in (
+        bad.verify_domain_admissibility(grid_points_per_dim=1),
+        verify_diagram_commutativity(bad, good, tol=0, grid_points_per_dim=1),
+    ):
+        _assert_inconclusive_diagram(report)
+        assert "counterexample" not in report
+
+
+@pytest.mark.parametrize("use_hint", [False, True])
+def test_callback_error_is_not_a_refutation_even_when_a_hint_predicts_one(use_hint):
+    unit = _box(0, 1)
+
+    def fail(_):
+        raise ValueError("controlled callback failure")
+
+    path = CategoricalLawMorphism(
+        "callback error", unit, unit, fail,
+        affine_bounds={"x": (2, {})} if use_hint else None,
+    )
+    report = path.verify_domain_admissibility(grid_points_per_dim=1)
+    _assert_inconclusive_diagram(report)
+    assert report["reason"] == ("callback_evaluation_failed" if use_hint else "evaluation_failed")
+    assert report["error"] == "controlled callback failure"
+    assert "counterexample" not in report
+    comparison = verify_diagram_commutativity(path, identity_morphism(unit), tol=0, grid_points_per_dim=1)
+    _assert_inconclusive_diagram(comparison)
+    assert comparison["reason"] == "evaluation_failed"
+    assert comparison["error"] == "controlled callback failure"
+
+
+@pytest.mark.parametrize(
+    "outcomes,completed,verdict",
+    [
+        (("verified", "refuted", "verified"), True, "refuted"),
+        (("failed", "refuted", "verified"), False, "inconclusive"),
+        (("verified", "refuted", "failed"), False, "inconclusive"),
+        (("verified", "inconclusive", "verified"), True, "inconclusive"),
+        (("inconclusive", "refuted", "verified"), True, "refuted"),
+    ],
+)
+def test_diagram_instance_aggregation_distinguishes_refutation_and_execution_failure(outcomes, completed, verdict):
+    unit = _box(0, 1, lambda _: True)
+    path = CategoricalLawMorphism("identity callback", unit, unit, lambda p: p)
+    other = CategoricalLawMorphism("constant callback", unit, unit, lambda _: {"x": Fraction(1, 4)})
+    malformed = CategoricalLawMorphism("empty callback", unit, unit, lambda _: {})
+    positive = verify_diagram_commutativity(path, path, tol=0, grid_points_per_dim=1)
+    negative = verify_diagram_commutativity(path, other, tol=0, grid_points_per_dim=1)
+    failed = verify_diagram_commutativity(path, malformed, tol=0, grid_points_per_dim=1)
+    thin = _box(0, 1, lambda point: point["x"] == Fraction(1, 7))
+    thin_path = identity_morphism(thin)
+    undetermined = verify_diagram_commutativity(thin_path, thin_path, tol=0, grid_points_per_dim=1)
+    assert positive["verdict"] == "verified"
+    _assert_refuted(negative, "numeric_discrepancy_exceeds_tolerance", "no_symbolic_conclusion")
+    _assert_inconclusive_diagram(failed)
+    _assert_inconclusive_diagram(undetermined, completed=True)
+    assert undetermined["reason"] == "no_admissible_sample"
+    reports = {"verified": positive, "refuted": negative, "failed": failed, "inconclusive": undetermined}
+
+    cases = tuple(reports[outcome] for outcome in outcomes)
+    # Isolate status reduction using actual public subreports, not invented
+    # path equalities or a stateful callback to fake non-associativity.
+    with patch("FormalZym.verification.categorical_diagrams.verify_diagram_commutativity",
+               side_effect=cases) as checked:
+        report = verify_associativity_and_identity(path, path, path, tol=0)
+    assert checked.call_count == 3
+    for name, item in zip(("associativity", "left_identity", "right_identity"), cases):
+        assert report[name] == item
+    _status(report, success=completed)
+    assert report["verdict"] == verdict
+    assert not report["instance_checks_passed"] and not report["instance_equalities_verified"]
+    assert not report["category_axioms_verified"]

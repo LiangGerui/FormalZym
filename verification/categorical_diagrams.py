@@ -8,6 +8,8 @@ Audit and structural composition support the declared runtime implementations;
 extensions may define pointwise behavior, but not inherit their proof scope.
 States and affine mappings use explicit native-string keys from iteration and
 one indexed read per key, never a distinct mapping view or storage fast path.
+Reports separate execution completion from a verified, refuted or inconclusive
+outcome, always restricted to their stated proof scope.
 """
 from __future__ import annotations
 
@@ -121,9 +123,9 @@ def _predicate_holds(
     return result
 
 
-def _status(success: bool, **fields: Any) -> Dict[str, Any]:
+def _status(completed: bool, **fields: Any) -> Dict[str, Any]:
     return {
-        "execution_status": "computation_completed" if success else "execution_failed",
+        "execution_status": "computation_completed" if completed else "execution_failed",
         "independently_scientifically_validated": False,
         "lean_kernel_verified": False,
         "floating_point_execution_proved": False,
@@ -386,6 +388,21 @@ def _observe_input(interface: TypedInterfaceObject, state: Any) -> Optional[Dict
     return None if keys is None else _read_mapping_once(state, keys)
 
 
+def _has_supported_image_values(target: TypedInterfaceObject, image: Dict[str, Any]) -> bool:
+    """A nonmember is a witness only when each observed value has a valid representation."""
+    for wire in target.quantities:
+        value = image[wire.name]
+        if wire.kind == "discrete_topology":
+            if type(value) is not str:
+                return False
+        else:
+            try:
+                _q(value)
+            except (ValueError, OverflowError):
+                return False
+    return True
+
+
 def _rejected_image_details(
     target: TypedInterfaceObject, image: Dict[str, Any],
 ) -> Dict[str, Any]:
@@ -630,8 +647,10 @@ def _check_symbolic(dom: TypedInterfaceObject, steps: Tuple[_Step, ...]) -> Dict
                 solver_backend="z3_smt_affine_check" if checked else "exact_rational_affine_check")
 
 
-def _failure(reason: str, **detail: Any) -> Dict[str, Any]:
-    return _status(False, verified=False, admissible=False, commutes=False,
+def _nonaffirmative(
+    reason: str, *, completed: bool, verdict: str, **detail: Any,
+) -> Dict[str, Any]:
+    return _status(completed, verdict=verdict, verified=False, admissible=False, commutes=False,
                    bounded_affine_domain_verified=False, bounded_affine_commutativity_verified=False,
                    reason=reason, **{"proof_scope": "no_symbolic_conclusion",
                                     "path_domains_verified": False,
@@ -641,6 +660,18 @@ def _failure(reason: str, **detail: Any) -> Dict[str, Any]:
                                     "affine_z3_checked": False,
                                     "affine_numeric_bounds_checked": False,
                                     **detail})
+
+
+def _failure(reason: str, **detail: Any) -> Dict[str, Any]:
+    return _nonaffirmative(reason, completed=False, verdict="inconclusive", **detail)
+
+
+def _inconclusive(reason: str, **detail: Any) -> Dict[str, Any]:
+    return _nonaffirmative(reason, completed=True, verdict="inconclusive", **detail)
+
+
+def _refutation(reason: str, **detail: Any) -> Dict[str, Any]:
+    return _nonaffirmative(reason, completed=True, verdict="refuted", **detail)
 
 
 def _report_invalid_predicate(
@@ -766,9 +797,12 @@ class CategoricalLawMorphism:
                 return _failure("invalid_callback_image", failed_sample=_point_record(point))
             if _contains_observed(target, image):
                 continue
-            return _failure("verified_image_violation", counterexample=_point_record(point),
-                            proof_scope="original_domain_witness", failed_codomain=target.name,
-                            failed_prefix_index=index, **_rejected_image_details(target, image))
+            details = _rejected_image_details(target, image)
+            if not _has_supported_image_values(target, image):
+                return _failure("invalid_callback_image", failed_sample=_point_record(point), **details)
+            return _refutation("verified_image_violation", counterexample=_point_record(point),
+                               proof_scope="original_domain_witness", failed_codomain=target.name,
+                               failed_prefix_index=index, **details)
         return None
 
     @_report_invalid_predicate
@@ -838,7 +872,7 @@ class CategoricalLawMorphism:
 
         samples = self.dom.sample_admissible_grid(grid_points_per_dim)
         if not samples:
-            return _failure("no_admissible_sample", checked_grid_points=0)
+            return _inconclusive("no_admissible_sample", checked_grid_points=0)
         # The callable checks exact containment. A looser comparison may
         # describe an approximation, never authorize an invalid composition.
         check_tol = Fraction(0)
@@ -851,20 +885,22 @@ class CategoricalLawMorphism:
                 return _failure("evaluation_failed", failed_sample=_point_record(pt), error=str(exc))
             if image is None or not _contains_observed(self.cod, image, tol=check_tol):
                 details = {} if image is None else _rejected_image_details(self.cod, image)
+                comparable = image is not None and _has_supported_image_values(self.cod, image)
                 # A predicate that already rejected these exact coordinates
                 # cannot become true just by relaxing the coordinate bounds.
                 within_requested_tolerance = (
-                    image is not None and eps > 0 and "failed_output_wire" in details
+                    comparable and image is not None and eps > 0 and "failed_output_wire" in details
                     and _contains_observed(self.cod, image, tol=eps)
                 )
-                return _failure("invalid_sample_image", failed_sample=_point_record(pt),
-                                proof_scope="finite_grid_check", tested_tolerance_exact="0",
-                                within_requested_tolerance=within_requested_tolerance, **details)
+                report = _refutation if comparable else _failure
+                return report("invalid_sample_image", failed_sample=_point_record(pt),
+                              proof_scope="finite_grid_check", tested_tolerance_exact="0",
+                              within_requested_tolerance=within_requested_tolerance, **details)
         if relaxed_miss:
-            return _failure("relaxation_inconclusive", checked_grid_points=len(samples),
-                            proof_scope="no_symbolic_conclusion", sample_checks_passed=True)
+            return _inconclusive("relaxation_inconclusive", checked_grid_points=len(samples),
+                                 proof_scope="no_symbolic_conclusion", sample_checks_passed=True)
         return _status(
-            True, verified=True, admissible=True, morphism=self.name,
+            True, verdict="verified", verified=True, admissible=True, morphism=self.name,
             bounded_affine_domain_verified=exact,
             proof_scope="bounded_exact_affine_domain_check" if exact else "finite_grid_check",
             proof_target="represented_rational_affine_model" if exact else "finite_grid",
@@ -1169,18 +1205,18 @@ def verify_diagram_commutativity(
                     if not path_a.dom.contains(point, tol=0) or not path_b.dom.contains(aligned, tol=0):
                         return _failure("unconfirmed_difference_witness")
                     # Map-level witness only: no assertion about intermediate domains.
-                    return _failure("exact_rational_difference_exceeds_tolerance",
-                                    counterexample=_point_record(point), failed_output_wire=name,
-                                    discrepancy_exact=str(abs(value)), tested_tolerance_exact=str(eps),
-                                    proof_scope="represented_terminal_difference",
-                                    path_domains_verified=False)
+                    return _refutation("exact_rational_difference_exceeds_tolerance",
+                                       counterexample=_point_record(point), failed_output_wire=name,
+                                       discrepancy_exact=str(abs(value)), tested_tolerance_exact=str(eps),
+                                       proof_scope="represented_terminal_difference",
+                                       path_domains_verified=False)
         audit = _check_symbolic(path_a.dom, (_Step(targets, delta),))
         if "reason" in audit:
             return _failure(**audit)
 
     samples = path_a.dom.sample_admissible_grid(grid_points_per_dim)
     if not samples:
-        return _failure("no_admissible_sample", checked_grid_points=0)
+        return _inconclusive("no_admissible_sample", checked_grid_points=0)
     sampled_max = Fraction(0)
     for point in samples:
         aligned = _rename_state_by_position(point, path_a.dom, path_b.dom)
@@ -1195,17 +1231,26 @@ def verify_diagram_commutativity(
             if out_b is None:
                 return _failure("invalid_terminal_shape", failed_path="right",
                                 failed_sample=_point_record(point))
+            # Validate the entire observed terminal pair before a discrepancy
+            # can count. No terminal or intermediate membership test is implied.
+            differences: List[Tuple[bool, Optional[Fraction]]] = []
             for qa, qb in zip(path_a.cod.quantities, path_b.cod.quantities):
                 x, y = out_a[qa.name], out_b[qb.name]
                 if qa.kind == "discrete_topology":
-                    if type(x) is not str or type(y) is not str or x != y:
+                    if type(x) is not str or type(y) is not str:
                         return _failure("discrete_mismatch", sample=_point_record(point))
+                    differences.append((x != y, None))
                 else:
-                    difference = abs(_q(x) - _q(y))
-                    if difference > eps:
-                        return _failure("numeric_discrepancy_exceeds_tolerance",
-                                        discrepancy_exact=str(difference), sample=_point_record(point))
-                    sampled_max = max(sampled_max, difference)
+                    differences.append((False, abs(_q(x) - _q(y))))
+            for labels_differ, difference in differences:
+                if labels_differ:
+                    return _refutation("discrete_mismatch", sample=_point_record(point))
+                if difference is None:
+                    continue
+                if difference > eps:
+                    return _refutation("numeric_discrepancy_exceeds_tolerance",
+                                       discrepancy_exact=str(difference), sample=_point_record(point))
+                sampled_max = max(sampled_max, difference)
         except _InvalidPredicateResult:
             raise
         except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
@@ -1213,7 +1258,7 @@ def verify_diagram_commutativity(
 
     maximum = worst if exact else sampled_max
     return _status(
-        True, commutes=True, path_domains_verified=False,
+        True, verdict="verified", commutes=True, path_domains_verified=False,
         bounded_affine_commutativity_verified=exact,
         proof_scope="bounded_exact_affine_difference_check" if exact else "finite_grid_check",
         proof_target="represented_rational_affine_model" if exact else "finite_grid",
@@ -1236,19 +1281,36 @@ def verify_associativity_and_identity(
         if issue is not None:
             return _failure(issue, category_axioms_verified=False,
                             instance_checks_passed=False, instance_equalities_verified=False)
-    try:
-        cases = {
-            "associativity": verify_diagram_commutativity((f >> g) >> h, f >> (g >> h), tol=tol),
-            "left_identity": verify_diagram_commutativity(identity_morphism(f.dom) >> f, f, tol=tol),
-            "right_identity": verify_diagram_commutativity(f >> identity_morphism(f.cod), f, tol=tol),
-        }
-    except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
-        return _failure("cannot_form_comparison", error=str(exc), category_axioms_verified=False,
-                        instance_checks_passed=False, instance_equalities_verified=False)
-    passed = all(item["commutes"] for item in cases.values())
-    equality = all(item.get("equality_verified", False) for item in cases.values())
+    comparisons = (
+        ("associativity", lambda: ((f >> g) >> h, f >> (g >> h))),
+        ("left_identity", lambda: (identity_morphism(f.dom) >> f, f)),
+        ("right_identity", lambda: (f >> identity_morphism(f.cod), f)),
+    )
+    cases: Dict[str, Any] = {}
+    formation_error: Optional[str] = None
+    for label, form in comparisons:
+        try:
+            left, right = form()
+            cases[label] = verify_diagram_commutativity(left, right, tol=tol)
+        except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
+            error = str(exc)
+            cases[label] = _failure("cannot_form_comparison", error=error)
+            if formation_error is None:
+                formation_error = error
+    if formation_error is not None:
+        return _failure("cannot_form_comparison", error=formation_error, category_axioms_verified=False,
+                        instance_checks_passed=False, instance_equalities_verified=False, **cases)
+
+    completed = all(item["execution_status"] == "computation_completed" for item in cases.values())
+    passed = completed and all(item["verdict"] == "verified" and item["commutes"]
+                               for item in cases.values())
+    equality = passed and all(item.get("equality_verified", False) for item in cases.values())
+    if completed and any(item["verdict"] == "refuted" for item in cases.values()):
+        verdict = "refuted"
+    else:
+        verdict = "verified" if passed else "inconclusive"
     return _status(
-        passed, category_axioms_verified=False, instance_checks_passed=passed,
+        completed, verdict=verdict, category_axioms_verified=False, instance_checks_passed=passed,
         instance_equalities_verified=equality, proof_scope="three_instance_comparisons",
         **cases,
     )
