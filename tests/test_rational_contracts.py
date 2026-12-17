@@ -90,6 +90,43 @@ def test_integer_seam_at_binary64_rounding_boundary(side):
         compose_sequential(first, second, inclusion_tol=1)
 
 
+@pytest.mark.parametrize("magnitude", ["wide_numerator", "beyond_evidence_bit_cap"])
+def test_interface_inclusion_rejection_does_not_render_exact_sample(magnitude):
+    value = (Fraction(10**5001, 3) if magnitude == "wide_numerator"
+             else Fraction(-1, 1 << 40000))
+    source = _box(value, value, name="source")
+    observed = []
+
+    def rejects(point):
+        observed.append(point["target"])
+        return False
+
+    target = _box(value, value, rejects, name="target")
+    reason = "codomain_exceeds_next_domain:target_invariant_violated_at_sample"
+    assert source.check_domain_subset_of(target, tol=0) == (False, reason, False)
+    assert observed == [value] and type(observed[0]) is Fraction
+    with pytest.raises(ValueError) as rejection:
+        compose_sequential(identity_morphism(source), identity_morphism(target),
+                           verify_admissibility=False, inclusion_tol=1)
+    assert str(rejection.value) == f"Cannot establish the interface inclusion: {reason}"
+    assert observed == [value, value]
+
+
+def test_interface_inclusion_keeps_predicate_result_and_ordinary_exception_distinct():
+    src = _box(0, 0)
+    assert src.check_domain_subset_of(_box(0, 0, lambda _: True)) == (True, None, False)
+    with pytest.raises(ValueError, match="Python bool"):
+        src.check_domain_subset_of(_box(0, 0, lambda _: 1))
+    error = RuntimeError("observed predicate cannot decide")
+
+    def broken(_):
+        raise error
+
+    with pytest.raises(RuntimeError) as raised:
+        src.check_domain_subset_of(_box(0, 0, broken))
+    assert raised.value is error
+
+
 def test_float_and_integer_representation_apply_before_every_box_check():
     n = 2**60
     x = float(n)
@@ -1127,6 +1164,155 @@ def test_affine_lazy_views_do_not_erase_predicate_contract_failure(phase, kind, 
         CategoricalLawMorphism.from_exact_affine("lazy coefficients", unit, unit, spec)
     assert ("Python bool" in str(captured.value)) is (kind == "predicate")
     assert view.key_passes == 1 and view.reads == (["x"] if phase == "value" else [])
+
+
+@pytest.mark.parametrize("mode", ["observed_stop", "untracked_stop", "observed_runtime", "untracked_runtime",
+                                 "missing", "normal"])
+@pytest.mark.parametrize("entry", ["grid", "hint", "terminal-left", "terminal-right"])
+def test_lazy_single_index_preserves_observed_failure_without_interpreting_cause(mode, entry):
+    unit = _box(0, 1)
+
+    def effect():
+        if mode.endswith("_stop"):
+            next(iter(()))
+        elif mode.endswith("_runtime"):
+            raise RuntimeError("real runtime failure") from StopIteration("unrelated cause")
+        elif mode == "missing":
+            raise KeyError("x")
+
+    def predicate(_):
+        effect()
+        return True
+
+    restricted = _box(0, 1, predicate)
+
+    def observe():
+        if mode.startswith("observed_"):
+            restricted.contains({"x": 0}, tol=0)
+        else:
+            effect()
+
+    returned = []
+
+    def forward(_):
+        view = _LazyDiagnosticView({"x": 0}, "value", observe)
+        returned.append(view)
+        return view
+
+    path = CategoricalLawMorphism(
+        "one lazy index", unit, unit, forward,
+        affine_bounds={"x": (2, {})} if entry == "hint" else None,
+    )
+    if entry in {"grid", "hint"}:
+        report = path.verify_domain_admissibility(grid_points_per_dim=1)
+        ordinary_reason = "invalid_sample_image" if entry == "grid" else "invalid_callback_image"
+    else:
+        reference = _map(unit, unit, 0)
+        paths = (path, reference) if entry == "terminal-left" else (reference, path)
+        report = verify_diagram_commutativity(*paths, tol=0, grid_points_per_dim=1)
+        ordinary_reason = "invalid_terminal_shape"
+    if mode == "normal":
+        _status(report)
+        assert report["verdict"] == "verified" and report["checked_grid_points"] == 1
+    else:
+        _assert_inconclusive_diagram(report)
+        assert "counterexample" not in report
+        if mode.startswith("observed_"):
+            assert report["reason"] == "predicate_evaluation_failed"
+            assert report["error_type"] == ("StopIteration" if mode.endswith("_stop") else "RuntimeError")
+        else:
+            assert report["reason"] == ordinary_reason and "error_type" not in report
+    assert len(returned) == (2 if mode == "normal" and entry == "hint" else 1)
+    assert all(view.key_passes == 1 and view.reads == ["x"] for view in returned)
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit, AsyncCancelledError, CancelledError])
+def test_lazy_index_does_not_absorb_control_flow_even_inside_a_nested_predicate(error_type):
+    unit = _box(0, 1)
+    error = error_type("controlled abort in a nested lazy predicate")
+
+    def reject(_):
+        raise error
+
+    restricted = _box(0, 1, reject)
+    view = _LazyDiagnosticView({"x": 0}, "value", lambda: restricted.contains({"x": 0}, tol=0))
+    path = CategoricalLawMorphism("lazy abort", unit, unit, lambda _: view)
+    with pytest.raises(error_type) as raised:
+        path.verify_domain_admissibility(grid_points_per_dim=1)
+    assert raised.value is error and view.key_passes == 1 and view.reads == ["x"]
+
+
+@pytest.mark.parametrize("layer", ["output", "input"])
+def test_nested_affine_index_keeps_the_original_observed_stop_iteration(layer):
+    unit = _box(0, 1)
+
+    def unfinished(_):
+        return next(iter(()))
+
+    restricted = _box(0, 1, unfinished)
+    effect = lambda: restricted.contains({"x": 0}, tol=0)
+    data = {"x": (0, {"x": 1})} if layer == "output" else {"x": 1}
+    view = _LazyDiagnosticView(data, "value", effect)
+    spec = view if layer == "output" else {"x": (0, view)}
+
+    def construct(state):
+        affine = CategoricalLawMorphism.from_exact_affine("nested lazy affine", unit, unit, spec)
+        return affine(state)
+
+    path = CategoricalLawMorphism("observed construction", unit, unit, construct)
+    report = path.verify_domain_admissibility(grid_points_per_dim=1)
+    _assert_inconclusive_diagram(report)
+    assert report["reason"] == "predicate_evaluation_failed" and report["error_type"] == "StopIteration"
+    assert view.key_passes == 1 and view.reads == ["x"]
+
+
+def test_affine_output_iteration_freezes_each_aliased_coefficient_view_before_next_getter():
+    src = _box(0, 1)
+    dst = TypedInterfaceObject("two wires", (QuantitySpec("a", "1", 0, 2), QuantitySpec("b", "1", 0, 2)))
+    events = []
+
+    class Terms(Mapping):
+        def __init__(self):
+            self.value = 0
+            self.pending = False
+            self.iterations = 0
+
+        def expose(self, value):
+            assert not self.pending, "freeze this capture before the next getter"
+            self.value = value
+            self.pending = True
+
+        def __iter__(self):
+            self.iterations += 1
+            return iter(("x",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            assert key == "x" and self.pending, "one indexed read per capture"
+            self.pending = False
+            events.append(("coefficient", self.value))
+            return self.value
+
+    terms = Terms()
+
+    class Outputs(Mapping):
+        def __iter__(self):
+            return iter(("a", "b"))
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, key):
+            events.append(("output", key))
+            terms.expose({"a": 1, "b": 3}[key])
+            return (0, terms)
+
+    affine = CategoricalLawMorphism.from_exact_affine("shared coefficient view", src, dst, Outputs())
+    assert affine({"x": Fraction(1, 2)}) == {"a": Fraction(1, 2), "b": Fraction(3, 2)}
+    assert events == [("output", "a"), ("coefficient", 1), ("output", "b"), ("coefficient", 3)]
+    assert terms.iterations == 2 and not terms.pending
 
 
 def test_exact_q_half_difference_is_a_completed_refutation_at_tight_tolerance():

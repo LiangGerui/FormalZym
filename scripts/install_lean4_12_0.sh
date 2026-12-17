@@ -27,7 +27,16 @@ require_pin "${FORMALZYM_LEAN_SHA256:-}" FORMALZYM_LEAN_SHA256
 
 if [ -x "${INSTALL_PREFIX}/bin/lean" ]; then
   check_bytes "${INSTALL_PREFIX}/bin/lean" "$FORMALZYM_LEAN_SHA256"
+  # These entry points are a minimum presence check, not library authentication.
+  for resource in lib/lean/Init.olean lib/lean/Std.olean; do
+    path="${INSTALL_PREFIX}/${resource}"
+    if [ ! -f "$path" ] || [ ! -r "$path" ] || [ ! -s "$path" ]; then
+      printf 'Existing Lean prefix is incomplete: expected readable, nonempty file %s\n' "$path" >&2
+      exit 1
+    fi
+  done
   "${INSTALL_PREFIX}/bin/lean" --version
+  printf '%s\n' 'Existing Lean prefix: pinned executable and library entry files present; version command succeeded. Library integrity and proof execution are not verified.' >&2
   exit 0
 fi
 
