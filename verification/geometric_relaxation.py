@@ -64,17 +64,6 @@ def check_ball_box_relaxation(
     )
 
 
-def _z3_rational(z3: Any, value: Fraction) -> Any:
-    """An installed solver that cannot encode an exact input is not absent."""
-    try:
-        return _z3_affine_value(z3, value)
-    except _ExactReportLimit:
-        raise
-    except (ValueError, OverflowError, TypeError, z3.Z3Exception) as exc:
-        # Do not try to render the same value again in the failure diagnostic.
-        raise _AffineSolverInconclusive("symbolic_exact_encoding_limit", type(exc).__name__) from exc
-
-
 def _box_solver(coefficients: Tuple[Fraction, ...], r: Fraction, upper: Fraction) -> str:
     try:
         import z3
@@ -84,11 +73,11 @@ def _box_solver(coefficients: Tuple[Fraction, ...], r: Fraction, upper: Fraction
         return "unavailable"
     variables = [z3.Real(f"coordinate_{i}") for i in range(len(coefficients))]
     constraints = [relation for x in variables
-                   for relation in (x >= _z3_rational(z3, -r), x <= _z3_rational(z3, r))]
+                   for relation in (x >= _z3_affine_value(z3, -r), x <= _z3_affine_value(z3, r))]
     solver = _nonempty_z3_premise(z3, constraints)
-    expression = sum((_z3_rational(z3, c) * x for c, x in zip(coefficients, variables)),
-                     _z3_rational(z3, Fraction(0)))
-    violated = _z3_has_counterexample(z3, solver, expression > _z3_rational(z3, upper))
+    expression = sum((_z3_affine_value(z3, c) * x for c, x in zip(coefficients, variables)),
+                     _z3_affine_value(z3, Fraction(0)))
+    violated = _z3_has_counterexample(z3, solver, expression > _z3_affine_value(z3, upper))
     return "sat" if violated else "unsat"
 
 
