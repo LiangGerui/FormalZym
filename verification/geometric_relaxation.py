@@ -120,7 +120,7 @@ def check_ball_halfspace(
         return _report_limit({**metadata, "solver_backend": "z3"}, exc)
     except _AffineSolverInconclusive as exc:
         return _status(False, solver_backend="z3", reason=exc.reason, solver_reason=exc.detail,
-                       **metadata)
+                       **exc.stage_fields(), **metadata)
     metadata.update(
         box_violation_z3=verdict,
         solver_backend="exact_rational" if verdict == "unavailable" else "z3_and_exact_rational",

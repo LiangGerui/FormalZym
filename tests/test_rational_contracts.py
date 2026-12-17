@@ -1926,3 +1926,182 @@ def test_tensor_keeps_default_nested_names_and_values_distinct():
     assert product.contains(point, tol=0)
     assert identity_morphism(product)(point) == point
     assert not product.contains({"L.L.x": point["L.L.x"], "R.x": point["R.x"]}, tol=0)
+
+_QUERY_FAILURE_SITES = (
+    ("construct", "solver", "premise.construct"),
+    ("premise_add", "add", "premise.add"),
+    ("premise_check", "check", "premise.check"),
+    ("premise_detail", "reason_unknown", "premise.reason_unknown"),
+    ("implication_push", "push", "implication.push"),
+    ("implication_add", "add", "implication.add"),
+    ("implication_check", "check", "implication.check"),
+    ("implication_detail", "reason_unknown", "implication.reason_unknown"),
+    ("implication_pop", "pop", "implication.pop"),
+)
+
+
+def _invoke_exact_status_query(route):
+    if route == "geometry":
+        return check_ball_halfspace([1], Fraction(2, 3), Fraction(2, 3))
+    path = identity_morphism(_box(Fraction(1, 3), Fraction(2, 3)))
+    return _exact_public_graph_report(path, route)
+
+
+def _arrange_solver_exception(constructor, site, method, error):
+    solver = constructor.return_value
+    solver.model.side_effect = AssertionError("status-only query does not read a model")
+    if site == "construct":
+        constructor.side_effect = error
+    elif site == "premise_detail":
+        solver.check.return_value = z3.unknown
+        solver.reason_unknown.side_effect = error
+    elif site == "implication_detail":
+        solver.check.side_effect = (z3.sat, z3.unknown)
+        solver.reason_unknown.side_effect = error
+    elif site == "implication_add":
+        solver.check.return_value = z3.sat
+        solver.add.side_effect = (None, error)
+    elif site == "implication_check":
+        solver.check.side_effect = (z3.sat, error)
+    elif site.startswith("implication_"):
+        solver.check.side_effect = (z3.sat, z3.unsat)
+        getattr(solver, method).side_effect = error
+    else:
+        getattr(solver, method).side_effect = error
+    return solver
+
+
+@pytest.mark.parametrize("route", ["domain", "terminal", "geometry"])
+@pytest.mark.parametrize("site,method,stage", _QUERY_FAILURE_SITES, ids=[case[0] for case in _QUERY_FAILURE_SITES])
+def test_public_status_query_api_errors_fail_closed_without_fallback(route, site, method, stage):
+    error = z3.Z3Exception("controlled ordinary query error")
+    with (
+        patch.object(z3, "Solver") as constructor,
+        patch.object(TypedInterfaceObject, "sample_admissible_grid",
+                     side_effect=AssertionError("no finite fallback on a solver error")) as grid,
+    ):
+        solver = _arrange_solver_exception(constructor, site, method, error)
+        report = _invoke_exact_status_query(route)
+    constructor.assert_called_once_with()
+    solver.model.assert_not_called()
+    grid.assert_not_called()
+    assert solver.push.call_count == int(site.startswith("implication_"))
+    assert solver.pop.call_count == int(site.startswith("implication_") and site != "implication_push")
+    assert report["reason"] == "symbolic_backend_query_failed"
+    assert report["solver_stage"] == stage
+    assert report["solver_reason"] == "Z3Exception"
+    assert report["proof_scope"] == "no_symbolic_conclusion"
+    assert report.get("counterexample") is None
+    if route == "geometry":
+        _status(report, success=False)
+        assert report["verdict"] == "inconclusive" and not report["bound_verified"]
+        assert report["solver_backend"] == "z3"
+        assert report["radius_exact"] == report["upper_exact"] == report["box_maximum_exact"] == "2/3"
+        assert "box_violation_z3" not in report
+    else:
+        _assert_inconclusive_diagram(report)
+        assert report["solver_backend"] == "z3_smt_affine_check"
+        assert not report["affine_z3_checked"] and not report["affine_numeric_bounds_checked"]
+
+
+@pytest.mark.parametrize("route", ["domain", "terminal", "geometry"])
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit, AsyncCancelledError, CancelledError])
+@pytest.mark.parametrize("during_implication", [False, True])
+def test_status_query_cancellation_propagates_even_if_ordinary_cleanup_fails(route, kind, during_implication):
+    interruption = kind("controlled query interruption")
+    with patch.object(z3, "Solver") as constructor:
+        solver = constructor.return_value
+        if during_implication:
+            solver.check.side_effect = (z3.sat, interruption)
+            solver.pop.side_effect = z3.Z3Exception("controlled ordinary cleanup error")
+        else:
+            solver.check.side_effect = interruption
+        with pytest.raises(kind) as original:
+            _invoke_exact_status_query(route)
+    assert original.value is interruption
+    assert solver.pop.call_count == int(during_implication)
+
+
+@pytest.mark.parametrize("route", ["domain", "terminal", "geometry"])
+@pytest.mark.parametrize("implication", [False, True])
+def test_returned_unknown_status_keeps_its_detail_without_an_api_exception(route, implication):
+    with patch.object(z3, "Solver") as constructor:
+        solver = constructor.return_value
+        solver.check.side_effect = (z3.sat, z3.unknown) if implication else (z3.unknown,)
+        solver.reason_unknown.return_value = "controlled unknown detail"
+        report = _invoke_exact_status_query(route)
+    assert solver.pop.call_count == int(implication)
+    _status(report, success=False)
+    assert report["verdict"] == "inconclusive"
+    assert report["reason"] == ("z3_implication_unknown" if implication else "z3_premise_unknown")
+    assert report["solver_reason"] == "controlled unknown detail"
+
+
+def test_exact_aggregate_retains_query_failure_in_formation_and_normal_sibling_evidence():
+    path = identity_morphism(_box(Fraction(1, 3), Fraction(2, 3)))
+    real_constructor = z3.Solver
+    error = z3.Z3Exception("controlled failure on the first premise only")
+    with patch.object(z3, "Solver") as constructor:
+        failed = constructor.return_value
+        failed.check.side_effect = error
+
+        def first_failure_then_real(*args, **kwargs):
+            if constructor.call_count == 1:
+                return failed
+            return real_constructor(*args, **kwargs)
+
+        constructor.side_effect = first_failure_then_real
+        report = verify_associativity_and_identity(path, path, path, tol=0)
+    _status(report, success=False)
+    assert report["verdict"] == "inconclusive"
+    assert not report["instance_checks_passed"]
+    assert not report["category_axioms_verified"] and not report["instance_equalities_verified"]
+    child = report["associativity"]
+    _assert_inconclusive_diagram(child)
+    assert child["reason"] == "symbolic_backend_query_failed"
+    assert child["solver_stage"] == "premise.check"
+    assert child["solver_reason"] == "Z3Exception"
+    assert child["solver_backend"] == "z3_smt_affine_check"
+    assert child["enclosing_observation_stage"] == "comparison_formation"
+    failed.check.assert_called_once_with()
+    failed.push.assert_not_called()
+    assert constructor.call_count > 1
+    for label in ("left_identity", "right_identity"):
+        good = report[label]
+        _status(good)
+        assert good["verdict"] == "verified" and good["equality_verified"] and good["affine_z3_checked"]
+
+
+def test_real_exact_status_routes_keep_positive_evidence_and_a_replayed_original_witness():
+    domain = _invoke_exact_status_query("domain")
+    terminal = _invoke_exact_status_query("terminal")
+    geometry = _invoke_exact_status_query("geometry")
+    for report in (domain, terminal, geometry):
+        _status(report)
+    assert domain["affine_z3_checked"] and domain["bounded_affine_domain_verified"]
+    assert terminal["affine_z3_checked"] and terminal["equality_verified"]
+    assert not terminal["path_domains_verified"]
+    assert geometry["solver_backend"] == "z3_and_exact_rational"
+    assert geometry["box_violation_z3"] == "unsat" and geometry["bound_verified"]
+    assert geometry["counterexample"] is None
+    refuted = check_ball_halfspace([1], Fraction(2, 3), Fraction(1, 3))
+    _status(refuted)
+    assert refuted["verdict"] == "refuted" and refuted["proof_scope"] == "original_ball_witness"
+    assert refuted["solver_backend"] == "z3_and_exact_rational" and refuted["box_violation_z3"] == "sat"
+    assert refuted["counterexample"] == ["2/3"] and refuted["value_at_witness_exact"] == "2/3"
+
+
+
+def test_status_query_keeps_the_first_ordinary_failure_when_pop_also_fails():
+    original = z3.Z3Exception("controlled primary check error")
+    cleanup = z3.Z3Exception("controlled secondary pop error")
+    with patch.object(z3, "Solver") as constructor:
+        solver = constructor.return_value
+        solver.check.side_effect = (z3.sat, original)
+        solver.pop.side_effect = cleanup
+        report = _invoke_exact_status_query("terminal")
+    solver.pop.assert_called_once_with()
+    _assert_inconclusive_diagram(report)
+    assert report["reason"] == "symbolic_backend_query_failed"
+    assert report["solver_stage"] == "implication.check"
+    assert report["solver_reason"] == "Z3Exception"
