@@ -2105,3 +2105,151 @@ def test_status_query_keeps_the_first_ordinary_failure_when_pop_also_fails():
     assert report["reason"] == "symbolic_backend_query_failed"
     assert report["solver_stage"] == "implication.check"
     assert report["solver_reason"] == "Z3Exception"
+
+
+_PREPARE_FAILURE_SITES = (
+    (z3, "Real", "premise.symbol"),
+    (z3.ArithRef, "__ge__", "premise.bounds"),
+    (z3.ArithRef, "__mul__", "implication.expression"),
+    (z3.ArithRef, "__add__", "implication.expression"),
+    (z3.ArithRef, "__gt__", "implication.violation"),
+)
+
+
+def _invoke_exact_preparation_report(route):
+    if route == "terminal":
+        unit = _box(Fraction(1, 3), Fraction(2, 3))
+        return verify_diagram_commutativity(
+            identity_morphism(unit), _map(unit, unit, Fraction(1, 2)), tol=Fraction(1, 6)
+        )
+    return _invoke_exact_status_query(route)
+
+
+@pytest.mark.parametrize("route,owner,operation,stage", [
+    pytest.param(route, owner, op, stage, id=f"{route}-{op}")
+    for route in ("domain", "terminal", "geometry") for owner, op, stage in _PREPARE_FAILURE_SITES
+    if (route, op) != ("geometry", "__gt__")
+] + [
+    # The right-hand RatNumRef bound takes priority over the ArithRef term
+    # in Python's rich-comparison dispatch, reflecting term > bound to __lt__.
+    pytest.param("geometry", z3.RatNumRef, "__lt__", "implication.violation", id="geometry-reflected-__lt__"),
+] + [
+    pytest.param(route, z3, "Or", "implication.violation", id=f"{route}-Or")
+    for route in ("domain", "terminal")
+])
+def test_native_smt_preparation_failure_keeps_the_exact_site_and_never_falls_back(route, owner, operation, stage):
+    error = z3.Z3Exception("controlled ordinary SMT preparation error")
+    with (
+        patch.object(owner, operation, side_effect=error) as preparation,
+        patch.object(z3, "Solver") as constructor,
+        patch.object(TypedInterfaceObject, "sample_admissible_grid",
+                     side_effect=AssertionError("no grid after SMT preparation refusal")) as grid,
+    ):
+        solver = constructor.return_value
+        solver.check.return_value = z3.sat
+        report = _invoke_exact_preparation_report(route)
+    preparation.assert_called_once()
+    if stage.startswith("premise."):
+        constructor.assert_not_called()
+        solver.add.assert_not_called()
+        solver.check.assert_not_called()
+    else:
+        constructor.assert_called_once_with()
+        solver.add.assert_called_once()
+        solver.check.assert_called_once_with()
+    solver.push.assert_not_called()
+    solver.pop.assert_not_called()
+    solver.model.assert_not_called()
+    grid.assert_not_called()
+    assert report["reason"] == "symbolic_backend_query_failed"
+    assert report["solver_stage"] == stage and report["solver_reason"] == "Z3Exception"
+    assert report["proof_scope"] == "no_symbolic_conclusion" and report.get("counterexample") is None
+    if route == "geometry":
+        _status(report, success=False)
+        assert report["verdict"] == "inconclusive" and not report["bound_verified"]
+        assert report["solver_backend"] == "z3" and "box_violation_z3" not in report
+        assert report["radius_exact"] == report["upper_exact"] == report["box_maximum_exact"] == "2/3"
+    else:
+        _assert_inconclusive_diagram(report)
+        assert report["solver_backend"] == "z3_smt_affine_check"
+        assert not report["affine_z3_checked"] and not report["affine_numeric_bounds_checked"]
+
+
+@pytest.mark.parametrize("route", ["terminal", "geometry"])
+@pytest.mark.parametrize("kind", [RuntimeError, KeyboardInterrupt, SystemExit, AsyncCancelledError, CancelledError])
+def test_smt_preparation_does_not_absorb_non_backend_errors_or_control_flow(route, kind):
+    original = kind("controlled non-backend preparation exception")
+    with (
+        patch.object(z3.ArithRef, "__mul__", side_effect=original) as operation,
+        pytest.raises(kind) as observed,
+    ):
+        _invoke_exact_preparation_report(route)
+    operation.assert_called_once()
+    assert observed.value is original
+
+
+@pytest.mark.parametrize("route", ["domain", "terminal", "geometry"])
+@pytest.mark.parametrize("kind", [ValueError, z3.Z3Exception])
+def test_smt_preparation_still_preserves_the_separate_numeral_encoding_failure(route, kind):
+    with (
+        patch.object(z3, "RealVal", side_effect=kind("controlled numeral encoding refusal")) as encoder,
+        patch.object(z3, "Solver", side_effect=AssertionError("no Solver after numeral encoding refusal")) as ctor,
+        patch.object(TypedInterfaceObject, "sample_admissible_grid",
+                     side_effect=AssertionError("no grid after numeral encoding refusal")) as grid,
+    ):
+        report = _invoke_exact_preparation_report(route)
+    encoder.assert_called_once()
+    ctor.assert_not_called()
+    grid.assert_not_called()
+    _status(report, success=False)
+    assert report["verdict"] == "inconclusive" and report["reason"] == "symbolic_exact_encoding_limit"
+    assert report["solver_reason"] == kind.__name__ and "solver_stage" not in report
+    assert report.get("counterexample") is None
+
+
+@pytest.mark.parametrize("implication", [False, True], ids=["premise-unknown", "implication-unknown"])
+def test_aggregate_preserves_actual_unknown_verdict_and_detail_in_the_formation_child(implication):
+    path = identity_morphism(_box(Fraction(1, 3), Fraction(2, 3)))
+    real_constructor = z3.Solver
+    reason = "z3_implication_unknown" if implication else "z3_premise_unknown"
+    detail = "controlled returned implication status" if implication else "controlled returned premise status"
+    with patch.object(z3, "Solver") as factory:
+        undecided = factory.return_value
+        # Use the actual UNKNOWN result sentinel, not an exception. Only the
+        # first child is controlled; the two siblings use the real solver.
+        undecided.check.side_effect = (z3.sat, z3.unknown) if implication else (z3.unknown,)
+        undecided.reason_unknown.return_value = detail
+
+        def first_unknown_then_real(*args, **kwargs):
+            if factory.call_count == 1:
+                return undecided
+            return real_constructor(*args, **kwargs)
+
+        factory.side_effect = first_unknown_then_real
+        report = verify_associativity_and_identity(path, path, path, tol=0)
+    _status(report, success=False)
+    assert report["verdict"] == "inconclusive" and report["proof_scope"] == "three_instance_comparisons"
+    assert not report["instance_checks_passed"] and not report["instance_equalities_verified"]
+    assert not report["category_axioms_verified"]
+    affected = report["associativity"]
+    _assert_inconclusive_diagram(affected)
+    assert affected["reason"] == reason and affected["solver_reason"] == detail
+    assert affected["enclosing_observation_stage"] == "comparison_formation"
+    assert affected["solver_backend"] == "z3_smt_affine_check" and "solver_stage" not in affected
+    assert not affected["affine_numeric_bounds_checked"] and not affected["affine_z3_checked"]
+    assert undecided.check.call_count == (2 if implication else 1)
+    assert undecided.push.call_count == undecided.pop.call_count == int(implication)
+    undecided.reason_unknown.assert_called_once_with()
+    undecided.model.assert_not_called()
+    for label in ("left_identity", "right_identity"):
+        sibling = report[label]
+        _status(sibling)
+        assert sibling["verdict"] == "verified" and sibling["equality_verified"] and sibling["affine_z3_checked"]
+
+
+def test_real_smt_preparation_checks_a_nontrivial_exact_terminal_bound_without_upgrading_it():
+    report = _invoke_exact_preparation_report("terminal")
+    _status(report)
+    assert report["verdict"] == "verified" and report["affine_z3_checked"]
+    assert report["tested_tolerance_exact"] == report["max_discrepancy_exact"] == "1/6"
+    assert not report["path_domains_verified"] and not report["equality_verified"]
