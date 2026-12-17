@@ -4,6 +4,10 @@ Finite floats are *defined* by their shortest round-trip decimal spelling.
 Integers, Fractions and rational strings are preserved exactly. A bound program
 evaluates in that one rational model, including every sequential join. An
 arbitrary callback is never certified by a declared map or by grid samples.
+Audit and structural composition support the declared runtime implementations;
+extensions may define pointwise behavior, but not inherit their proof scope.
+States and affine mappings use explicit native-string keys from iteration and
+one indexed read per key, never a distinct mapping view or storage fast path.
 """
 from __future__ import annotations
 
@@ -13,7 +17,7 @@ from functools import wraps
 import math
 import re
 from types import MappingProxyType
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple, Union
 
 from FormalZym.verification.lean_bio_kernel import _to_exact_fraction
 
@@ -25,13 +29,11 @@ _Map = Mapping[str, _Form]
 
 
 def _q(value: ExactScalar, field: str = "scalar") -> Fraction:
-    if isinstance(value, bool) or not isinstance(value, (Fraction, int, float, str)):
-        raise ValueError(f"{field} must be a rational scalar or finite float.")
     return _to_exact_fraction(value, field_name=field)
 
 
 def _endpoint(value: ExactScalar, *, lower: bool) -> _Bound:
-    if isinstance(value, float) and math.isinf(value):
+    if type(value) is float and math.isinf(value):
         if value != (-math.inf if lower else math.inf):
             raise ValueError("Only a lower -inf or an upper +inf may be unbounded.")
         return value
@@ -60,7 +62,47 @@ def _render(value: Fraction) -> Union[int, float, str]:
     return str(value)
 
 
-def _point_record(point: Mapping[str, Any]) -> Dict[str, Any]:
+def _explicit_mapping_keys(mapping: Any) -> Optional[Tuple[str, ...]]:
+    """Only iteration declares the keys; observe it once and before lookup."""
+    if not isinstance(mapping, Mapping):
+        return None
+    try:
+        keys = tuple(key for key in mapping)
+    except _InvalidPredicateResult:
+        raise
+    except Exception:
+        return None
+    if any(type(key) is not str for key in keys) or len(keys) != len(set(keys)):
+        return None
+    return keys
+
+
+class _UnreadableMapping(ValueError):
+    """An explicitly declared key cannot be observed."""
+
+
+def _indexed_values(
+    mapping: Mapping[str, Any], keys: Tuple[str, ...],
+) -> Iterator[Tuple[str, Any]]:
+    for key in keys:
+        try:
+            value = mapping[key]
+        except _InvalidPredicateResult:
+            raise
+        except Exception as exc:
+            raise _UnreadableMapping from exc
+        yield key, value
+
+
+def _read_mapping_once(mapping: Mapping[str, Any], keys: Tuple[str, ...]) -> Optional[Dict[str, Any]]:
+    """Read the indexed values, not an alternate items/keys/storage view."""
+    try:
+        return dict(_indexed_values(mapping, keys))
+    except _UnreadableMapping:
+        return None
+
+
+def _point_record(point: Dict[str, Any]) -> Dict[str, Any]:
     # An arbitrary predicate may distinguish strings, floats and Fractions.
     # Keep the original witness replayable under that same predicate.
     return dict(point)
@@ -168,7 +210,7 @@ class QuantitySpec:
     def contains_value(self, val: Any, *, tol: ExactScalar = 1e-7) -> bool:
         eps = _tolerance(tol)
         if self.kind == "discrete_topology":
-            return isinstance(val, str) and (not self.allowed_discrete or val in self.allowed_discrete)
+            return type(val) is str and (not self.allowed_discrete or val in self.allowed_discrete)
         try:
             x = _q(val)
         except (ValueError, OverflowError):
@@ -221,34 +263,49 @@ class TypedInterfaceObject:
         object.__setattr__(self, "quantities", quantities)
 
     def has_bounded_continuous_box_only(self) -> bool:
-        return (bool(self.quantities) and self.invariant_fn is None
-                and all(q.bounded_continuous for q in self.quantities))
+        return (
+            _has_declared_interface(self)
+            and bool(self.quantities)
+            and self.invariant_fn is None
+            and all(q.bounded_continuous for q in self.quantities)
+        )
+
+    def _state_keys(self, state: Any) -> Optional[Tuple[str, ...]]:
+        keys = _explicit_mapping_keys(state)
+        if keys is None or set(keys) != {q.name for q in self.quantities}:
+            return None
+        return keys
 
     def has_state_shape(self, state: Any) -> bool:
-        """Validate the mapping and its explicit keys, without a domain test."""
-        return isinstance(state, Mapping) and set(state) == {q.name for q in self.quantities}
+        """Validate only explicitly iterated keys, without looking up values."""
+        return self._state_keys(state) is not None
 
-    def _snapshot_output(self, output: Any) -> Optional[Dict[str, Any]]:
-        """Own the current mapping before any further callback can reuse it.
+    def _snapshot_state(self, state: Any) -> Optional[Dict[str, Any]]:
+        """Own an observed state, retaining its order and raw scalar values."""
+        if type(self).has_state_shape is TypedInterfaceObject.has_state_shape:
+            keys = self._state_keys(state)
+            return None if keys is None else _read_mapping_once(state, keys)
+        # A direct extension can check its own shape, but cannot reinterpret
+        # the original mapping through a second view.
+        keys = _explicit_mapping_keys(state)
+        snapshot = None if keys is None else _read_mapping_once(state, keys)
+        return snapshot if snapshot is not None and self.has_state_shape(dict(snapshot)) else None
 
-        Values in the supported model are immutable scalar values. Explicit
-        keys are required, even for mappings that supply missing defaults.
-        This does not claim that the output satisfies its codomain predicate.
-        """
-        if not self.has_state_shape(output):
-            return None
-        return dict(output)
+    def _contains_snapshot(self, state: Dict[str, Any], *, tol: Fraction) -> bool:
+        if any(not q.contains_value(state[q.name], tol=tol) for q in self.quantities):
+            return False
+        # A predicate must not mutate the state used for subsequent execution,
+        # diagnostics or purely numeric comparison.
+        return self.invariant_fn is None or _predicate_holds(self.invariant_fn, dict(state))
 
     def contains(self, state: Mapping[str, Any], *, tol: ExactScalar = 1e-7) -> bool:
         eps = _tolerance(tol)
-        if not self.has_state_shape(state):
-            return False
-        if any(q.name not in state or not q.contains_value(state[q.name], tol=eps)
-               for q in self.quantities):
-            return False
-        return self.invariant_fn is None or _predicate_holds(self.invariant_fn, state)
+        snapshot = self._snapshot_state(state)
+        return snapshot is not None and self._contains_snapshot(snapshot, tol=eps)
 
     def is_wire_compatible_with(self, target: "TypedInterfaceObject") -> Tuple[bool, Optional[str]]:
+        if not _has_declared_interface(self) or not _has_declared_interface(target):
+            return False, "unsupported_extended_interface"
         if len(self.quantities) != len(target.quantities):
             return False, f"arity_mismatch:{len(self.quantities)}!={len(target.quantities)}"
         for q_src, q_dst in zip(self.quantities, target.quantities):
@@ -267,7 +324,9 @@ class TypedInterfaceObject:
     def check_domain_subset_of(
         self, target: "TypedInterfaceObject", *, tol: ExactScalar = 0.0
     ) -> Tuple[bool, Optional[str], bool]:
-        """Return (compatible, diagnostic, deductive). No rounding at zero."""
+        """Check declared interfaces; extensions cannot inherit a deduction."""
+        if not _has_declared_interface(self) or not _has_declared_interface(target):
+            return False, "unsupported_extended_interface", False
         wire_ok, wire_err = self.is_wire_compatible_with(target)
         if not wire_ok:
             return False, wire_err, False
@@ -310,6 +369,65 @@ class TypedInterfaceObject:
         return [pt for pt in grid if self.contains(pt, tol=0)]
 
 
+def _contains_observed(
+    interface: TypedInterfaceObject, state: Dict[str, Any], *, tol: ExactScalar = 0,
+) -> bool:
+    """Reuse the observation; honor a direct extension's membership override."""
+    if type(interface) is TypedInterfaceObject:
+        return interface._contains_snapshot(state, tol=_tolerance(tol))
+    return interface.contains(dict(state), tol=tol)
+
+
+def _observe_input(interface: TypedInterfaceObject, state: Any) -> Optional[Dict[str, Any]]:
+    if type(interface) is TypedInterfaceObject:
+        return interface._snapshot_state(state)
+    # An extension's public contains method may implement a different domain.
+    keys = _explicit_mapping_keys(state)
+    return None if keys is None else _read_mapping_once(state, keys)
+
+
+def _rejected_image_details(
+    target: TypedInterfaceObject, image: Dict[str, Any],
+) -> Dict[str, Any]:
+    details: Dict[str, Any] = {"failed_image": _point_record(image)}
+    for wire in target.quantities:
+        actual = image[wire.name]
+        if not wire.contains_value(actual, tol=0):
+            details.update(failed_output_wire=wire.name, failed_value=actual)
+            if wire.kind != "discrete_topology":
+                try:
+                    details["failed_value_exact"] = str(_q(actual))
+                except (ValueError, OverflowError):
+                    details["failed_value_exact"] = None
+            break
+    return details
+
+
+def _has_declared_quantity(coord: QuantitySpec) -> bool:
+    """Recognize the native declaration whose membership rules are audited."""
+    return (
+        type(coord) is QuantitySpec
+        and type(coord.name) is str
+        and type(coord.unit) is str
+        and type(coord.kind) is str
+        and (coord.quantity_family is None or type(coord.quantity_family) is str)
+        and type(coord.allowed_discrete) is tuple
+        and all(type(label) is str for label in coord.allowed_discrete)
+        and (type(coord.lower) is Fraction or (type(coord.lower) is float and coord.lower == -math.inf))
+        and (type(coord.upper) is Fraction or (type(coord.upper) is float and coord.upper == math.inf))
+    )
+
+
+def _has_declared_interface(interface: TypedInterfaceObject) -> bool:
+    """Do not use a polymorphic declaration to authorize a box proof."""
+    return (
+        type(interface) is TypedInterfaceObject
+        and type(interface.name) is str
+        and type(interface.quantities) is tuple
+        and all(_has_declared_quantity(coord) for coord in interface.quantities)
+    )
+
+
 def _rename_state_by_position(
     state: Mapping[str, Any],
     src_obj: TypedInterfaceObject,
@@ -325,18 +443,32 @@ def _normal_map(
     dom: TypedInterfaceObject, cod: TypedInterfaceObject, spec: Mapping[str, Any],
     *, complete: bool
 ) -> _Map:
-    """Copy and freeze each coefficient, checking all input and output keys."""
+    """Validate and freeze the same explicit affine view used at runtime."""
+    if any(type(q.name) is not str for obj in (dom, cod) for q in obj.quantities):
+        raise ValueError("Affine wire names must be native strings.")
     inputs = {q.name for q in dom.quantities if q.kind != "discrete_topology"}
     outputs = {q.name for q in cod.quantities if q.kind != "discrete_topology"}
     if complete and (len(dom.quantities) != len(inputs) or len(cod.quantities) != len(outputs)):
         raise ValueError("Exact affine programs require continuous wires.")
-    if not set(spec).issubset(outputs) or (complete and set(spec) != outputs):
-        raise ValueError("Affine output keys must match the continuous codomain.")
-    norm = {}
-    for key, (bias, coeffs) in spec.items():
-        if not set(coeffs).issubset(inputs):
-            raise ValueError("Unknown or discrete affine input wire.")
-        norm[key] = (_q(bias, "bias"), MappingProxyType({k: _q(v, "coefficient") for k, v in coeffs.items()}))
+    output_keys = _explicit_mapping_keys(spec)
+    if output_keys is None or not set(output_keys).issubset(outputs) or (complete and set(output_keys) != outputs):
+        raise ValueError("Affine output keys must be native strings and match the continuous codomain.")
+    norm: Dict[str, _Form] = {}
+    try:
+        for key, (bias, coeffs) in _indexed_values(spec, output_keys):
+            # Freeze each form before reading the next output. A mapping may
+            # otherwise reuse and overwrite a returned coefficient buffer.
+            input_keys = _explicit_mapping_keys(coeffs)
+            if input_keys is None or not set(input_keys).issubset(inputs):
+                raise ValueError("Affine input keys must be native strings on continuous domain wires.")
+            coefficients = _read_mapping_once(coeffs, input_keys)
+            if coefficients is None:
+                raise ValueError("Cannot read the declared affine input keys.")
+            norm[key] = (_q(bias, "bias"), MappingProxyType({
+                wire: _q(value, "coefficient") for wire, value in coefficients.items()
+            }))
+    except _UnreadableMapping as exc:
+        raise ValueError("Cannot read the declared affine output keys.") from exc
     return MappingProxyType(norm)
 
 
@@ -372,10 +504,13 @@ class _RationalProgram:
             _Step(step.target, _normal_map(self.dom, step.target, step.mapping, complete=True))
             for step in self.steps
         ))
-        wiring = MappingProxyType(dict(self.routing))
+        routing_keys = _explicit_mapping_keys(self.routing)
+        wiring = None if routing_keys is None else _read_mapping_once(self.routing, routing_keys)
+        if wiring is None or any(type(src) is not str for src in wiring.values()):
+            raise ValueError("Wiring identifiers must be native strings with an explicit readable mapping.")
         if any(self.terminal.get(dst) != (0, {src: 1}) for dst, src in wiring.items()):
             raise ValueError("Wiring and rational map disagree.")
-        object.__setattr__(self, "routing", wiring)
+        object.__setattr__(self, "routing", MappingProxyType(wiring))
 
     @property
     def terminal(self) -> _Map:
@@ -534,7 +669,7 @@ class CategoricalLawMorphism:
         name: str,
         dom: TypedInterfaceObject,
         cod: TypedInterfaceObject,
-        forward_fn: Callable[[Mapping[str, Any]], Dict[str, Any]],
+        forward_fn: Callable[[Mapping[str, Any]], Mapping[str, Any]],
         *,
         affine_bounds: Optional[Mapping[str, Tuple[ExactScalar, Mapping[str, ExactScalar]]]] = None,
         output_bounds_override: Optional[Mapping[str, Tuple[float, float]]] = None,
@@ -586,17 +721,23 @@ class CategoricalLawMorphism:
                    provenance=provenance, atomic_laws=atomic_laws)
 
     def has_full_bound_exact_affine_coverage(self) -> bool:
+        if _path_contract_issue(self) is not None:
+            return False
         program = self._program
         return bool(program is not None and self.dom.has_bounded_continuous_box_only()
                     and all(step.target.has_bounded_continuous_box_only() for step in program.steps))
 
+    def _observe_image(self, state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        return self.cod._snapshot_state(self.forward_fn(state))
+
     def __call__(self, state: Mapping[str, Any]) -> Dict[str, Any]:
-        if not self.dom.contains(state, tol=0):
+        point = _observe_input(self.dom, state)
+        if point is None or not _contains_observed(self.dom, point):
             raise ValueError(f"Input state violates the domain of {self.dom.name}.")
-        out = self.cod._snapshot_output(self.forward_fn(state))
-        if out is None or not self.cod.contains(out, tol=0):
+        image = self._observe_image(point)
+        if image is None or not _contains_observed(self.cod, image):
             raise ValueError(f"Image of {self.name} violates the domain of {self.cod.name}.")
-        return out
+        return image
 
     def __rshift__(self, other: "CategoricalLawMorphism") -> "CategoricalLawMorphism":
         return compose_sequential(self, other)
@@ -604,43 +745,30 @@ class CategoricalLawMorphism:
     def __matmul__(self, other: "CategoricalLawMorphism") -> "CategoricalLawMorphism":
         return compose_parallel_tensor(self, other)
 
-    def _violation_at(self, point: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    def _violation_at(self, point: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Only report counterexamples checked in the original, unrelaxed model."""
         if not self.dom.contains(point, tol=0):
             return None
         program = self._program
         if program is None:
             try:
-                actual = self.forward_fn(dict(point))
+                image = self._observe_image(dict(point))
             except _InvalidPredicateResult:
                 raise
             except (ValueError, ArithmeticError, KeyError, TypeError) as exc:
                 return _failure("callback_evaluation_failed", failed_sample=_point_record(point),
                                 error=str(exc))
-            evaluations = [(self.cod, actual)]
+            evaluations = [(self.cod, image)]
         else:
             evaluations = [(step.target, _evaluate(step.mapping, point)) for step in program.steps]
         for index, (target, image) in enumerate(evaluations, start=1):
-            if not target.has_state_shape(image):
+            if image is None:
                 return _failure("invalid_callback_image", failed_sample=_point_record(point))
-            if target.contains(image, tol=0):
+            if _contains_observed(target, image):
                 continue
-            details: Dict[str, Any] = {
-                "failed_codomain": target.name, "failed_prefix_index": index,
-                "failed_image": _point_record(image),
-            }
-            for wire in target.quantities:
-                actual = image[wire.name]
-                if not wire.contains_value(actual, tol=0):
-                    details.update(failed_output_wire=wire.name, failed_value=actual)
-                    if wire.kind != "discrete_topology":
-                        try:
-                            details["failed_value_exact"] = str(_q(actual))
-                        except (ValueError, OverflowError):
-                            details["failed_value_exact"] = None
-                    break
             return _failure("verified_image_violation", counterexample=_point_record(point),
-                            proof_scope="original_domain_witness", **details)
+                            proof_scope="original_domain_witness", failed_codomain=target.name,
+                            failed_prefix_index=index, **_rejected_image_details(target, image))
         return None
 
     @_report_invalid_predicate
@@ -652,9 +780,12 @@ class CategoricalLawMorphism:
         A failed relaxed inequality can reject a point only if the original
         preconditions and its actual violation were both demonstrated.
         """
+        issue = _path_contract_issue(self)
+        if issue is not None:
+            return _failure(issue)
         eps = _tolerance(tol)
         program = self._program
-        exact = self.has_full_bound_exact_affine_coverage()
+        exact = CategoricalLawMorphism.has_full_bound_exact_affine_coverage(self)
         relaxed_miss = False
         steps = program.steps if program is not None else self._hints
         for index, step in enumerate(steps, start=1):
@@ -713,15 +844,22 @@ class CategoricalLawMorphism:
         check_tol = Fraction(0)
         for pt in samples:
             try:
-                image = self.forward_fn(dict(pt))
+                image = self._observe_image(dict(pt))
             except _InvalidPredicateResult:
                 raise
             except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
                 return _failure("evaluation_failed", failed_sample=_point_record(pt), error=str(exc))
-            if not self.cod.contains(image, tol=check_tol):
+            if image is None or not _contains_observed(self.cod, image, tol=check_tol):
+                details = {} if image is None else _rejected_image_details(self.cod, image)
+                # A predicate that already rejected these exact coordinates
+                # cannot become true just by relaxing the coordinate bounds.
+                within_requested_tolerance = (
+                    image is not None and eps > 0 and "failed_output_wire" in details
+                    and _contains_observed(self.cod, image, tol=eps)
+                )
                 return _failure("invalid_sample_image", failed_sample=_point_record(pt),
                                 proof_scope="finite_grid_check", tested_tolerance_exact="0",
-                                within_requested_tolerance=self.cod.contains(image, tol=eps))
+                                within_requested_tolerance=within_requested_tolerance, **details)
         if relaxed_miss:
             return _failure("relaxation_inconclusive", checked_grid_points=len(samples),
                             proof_scope="no_symbolic_conclusion", sample_checks_passed=True)
@@ -735,6 +873,30 @@ class CategoricalLawMorphism:
             tested_tolerance=0, tested_tolerance_exact="0", requested_tolerance_exact=str(eps),
             atomic_laws=list(self.atomic_laws), **audit,
         )
+
+
+def _path_contract_issue(path: CategoricalLawMorphism) -> Optional[str]:
+    """Recognize the declared executable and all its declared interface steps.
+
+    Subclass methods, including claimed eligibility, do not establish their
+    own authority for reasoning or for a structural rewrite.
+    """
+    if type(path) is not CategoricalLawMorphism:
+        return "unsupported_extended_morphism"
+    if not _has_declared_interface(path.dom) or not _has_declared_interface(path.cod):
+        return "unsupported_extended_interface"
+    program = path._program
+    steps = program.steps if program is not None else path._hints
+    if any(not _has_declared_interface(step.target) for step in steps):
+        return "unsupported_extended_interface"
+    return None
+
+
+def _require_declared_paths(*paths: CategoricalLawMorphism) -> None:
+    for path in paths:
+        issue = _path_contract_issue(path)
+        if issue is not None:
+            raise TypeError(f"{issue}: structure requires the declared interface and execution semantics.")
 
 
 def _rational_path(name: str, dom: TypedInterfaceObject, steps: Tuple[_Step, ...],
@@ -769,6 +931,7 @@ def compose_sequential(
     verify_admissibility: bool = True, inclusion_tol: ExactScalar = 0.0,
 ) -> CategoricalLawMorphism:
     """Compose by position, not name. Validate the join even with verification deferred."""
+    _require_declared_paths(f, g)
     wire_ok, err = f.cod.is_wire_compatible_with(g.dom)
     if not wire_ok:
         raise TypeError(f"Cannot compose {g.name} o {f.name}: {err}")
@@ -817,6 +980,10 @@ def tensor_interface_objects(
     Monoidal product `(X_1 (x) X_2, D_{X_1} x D_{X_2})` with disjoint wire namespaces,
     preserving component canonical semantic families and conjointly verifying `invariant_fn`.
     """
+    if not _has_declared_interface(obj_a) or not _has_declared_interface(obj_b):
+        raise TypeError("unsupported_extended_interface: cannot omit component membership in a tensor.")
+    if type(prefix_a) is not str or type(prefix_b) is not str:
+        raise ValueError("Tensor prefixes must be native strings.")
     if prefix_a == prefix_b:
         raise ValueError(f"Tensor prefixes must be distinct, got {prefix_a!r} == {prefix_b!r}.")
     qs: List[QuantitySpec] = []
@@ -870,14 +1037,16 @@ def tensor_interface_objects(
 
 
 def _prefix_map(mapping: _Map, prefix: str) -> Dict[str, _Form]:
-    return {f"{prefix}.{k}": (b, {f"{prefix}.{i}": c for i, c in coeffs.items()})
-            for k, (b, coeffs) in mapping.items()}
+    # The affine normalizer admitted only native string identifiers.
+    return {prefix + "." + key: (bias, {prefix + "." + wire: c for wire, c in coeffs.items()})
+            for key, (bias, coeffs) in mapping.items()}
 
 
 def compose_parallel_tensor(
     f: CategoricalLawMorphism, g: CategoricalLawMorphism,
 ) -> CategoricalLawMorphism:
     """Keep every factor prefix, even if multiple prefixes share their target."""
+    _require_declared_paths(f, g)
     dom = tensor_interface_objects(f.dom, g.dom)
     cod = tensor_interface_objects(f.cod, g.cod)
     name = f"({f.name} (x) {g.name})"
@@ -930,7 +1099,8 @@ def project_morphism(
 
 def _wire_map(name: str, dom: TypedInterfaceObject, cod: TypedInterfaceObject,
               wires: Mapping[str, str]) -> CategoricalLawMorphism:
-    if (dom.invariant_fn is not None or cod.invariant_fn is not None
+    if (not _has_declared_interface(dom) or not _has_declared_interface(cod)
+            or dom.invariant_fn is not None or cod.invariant_fn is not None
             or any(q.kind == "discrete_topology" for q in dom.quantities + cod.quantities)):
         return CategoricalLawMorphism(name, dom, cod,
                                       lambda s: {out: s[inp] for out, inp in wires.items()}, atomic_laws=())
@@ -965,13 +1135,17 @@ def verify_diagram_commutativity(
     The exact check requires a common, non-empty represented input box.
     At positive tolerance this is an error bound, not equality.
     """
+    for path in (path_a, path_b):
+        issue = _path_contract_issue(path)
+        if issue is not None:
+            return _failure(issue)
     eps = _tolerance(tol)
     for a, b in ((path_a.dom, path_b.dom), (path_a.cod, path_b.cod)):
         compatible, reason = a.is_wire_compatible_with(b)
         if not compatible:
             return _failure(f"boundary_signature_mismatch:{reason}")
-    exact = (path_a.has_full_bound_exact_affine_coverage()
-             and path_b.has_full_bound_exact_affine_coverage()
+    exact = (CategoricalLawMorphism.has_full_bound_exact_affine_coverage(path_a)
+             and CategoricalLawMorphism.has_full_bound_exact_affine_coverage(path_b)
              and all(q1.lower == q2.lower and q1.upper == q2.upper
                      for q1, q2 in zip(path_a.dom.quantities, path_b.dom.quantities)))
     audit: Dict[str, Any] = {
@@ -1013,18 +1187,18 @@ def verify_diagram_commutativity(
         if not path_b.dom.contains(aligned, tol=0):
             return _failure("domain_mismatch_on_sample", sample=_point_record(point))
         try:
-            out_a = path_a.cod._snapshot_output(path_a.forward_fn(dict(point)))
+            out_a = path_a._observe_image(dict(point))
             if out_a is None:
                 return _failure("invalid_terminal_shape", failed_path="left",
                                 failed_sample=_point_record(point))
-            out_b = path_b.cod._snapshot_output(path_b.forward_fn(dict(aligned)))
+            out_b = path_b._observe_image(dict(aligned))
             if out_b is None:
                 return _failure("invalid_terminal_shape", failed_path="right",
                                 failed_sample=_point_record(point))
             for qa, qb in zip(path_a.cod.quantities, path_b.cod.quantities):
                 x, y = out_a[qa.name], out_b[qb.name]
                 if qa.kind == "discrete_topology":
-                    if not isinstance(x, str) or not isinstance(y, str) or x != y:
+                    if type(x) is not str or type(y) is not str or x != y:
                         return _failure("discrete_mismatch", sample=_point_record(point))
                 else:
                     difference = abs(_q(x) - _q(y))
@@ -1057,6 +1231,11 @@ def verify_associativity_and_identity(
     tol: ExactScalar = 1e-6,
 ) -> Dict[str, Any]:
     """Compare three concrete diagrams; not a proof over a category of all paths."""
+    for path in (f, g, h):
+        issue = _path_contract_issue(path)
+        if issue is not None:
+            return _failure(issue, category_axioms_verified=False,
+                            instance_checks_passed=False, instance_equalities_verified=False)
     try:
         cases = {
             "associativity": verify_diagram_commutativity((f >> g) >> h, f >> (g >> h), tol=tol),

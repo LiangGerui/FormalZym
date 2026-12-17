@@ -8,6 +8,8 @@ import re
 import shutil
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Union
 
+from FormalZym.core.enzymology import _snapshot_plain_fraction
+
 
 ALLOWED_LEAN_AXIOMS: FrozenSet[str] = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
@@ -83,22 +85,27 @@ CORE_FORMAL_BIO_THEOREMS: Tuple[str, ...] = (
 def _to_exact_fraction(value: Any, *, field_name: str = "value") -> Fraction:
     """Exact model for affine and geometry APIs (not the binary64 metric API).
 
-    Integers and fractions retain their values. Finite floats use the decimal
-    spelling returned by str(float), not Fraction.from_float. A rational string
-    goes straight to Fraction without a binary64 range check. Exponents are
-    bounded for textual inputs to reject disproportionate expansions.
+    Plain integers are unbounded. Plain Fractions require plain integer
+    components and a positive denominator; a fresh canonical Fraction is
+    returned. Plain finite floats use their shortest decimal spelling, not
+    the exact binary64 ratio. Plain rational strings are parsed directly,
+    with bounded exponent expansion. Booleans and subclasses are not accepted.
     """
-    if isinstance(value, bool):
+    kind = type(value)
+    if kind is bool:
         raise ValueError(f"{field_name} cannot be a Boolean.")
-    if isinstance(value, Fraction):
-        return value
-    if isinstance(value, int):
+    if kind is Fraction:
+        try:
+            return _snapshot_plain_fraction(value)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be a Fraction with plain integer components and a positive denominator.") from exc
+    if kind is int:
         return Fraction(value)
-    if isinstance(value, float):
+    if kind is float:
         if not math.isfinite(value):
             raise ValueError(f"{field_name} must be finite.")
-        return Fraction(str(float(value)))
-    if isinstance(value, str):
+        return Fraction(str(value))
+    if kind is str:
         token = value.strip()
         exponent = re.search(r"[Ee]([+-]?[\d_]+)$", token)
         try:
@@ -107,7 +114,7 @@ def _to_exact_fraction(value: Any, *, field_name: str = "value") -> Fraction:
             return Fraction(token)
         except (ValueError, ZeroDivisionError) as exc:
             raise ValueError(f"{field_name} is not a supported rational literal.") from exc
-    raise ValueError(f"{field_name} must be an integer, Fraction, finite float, or rational string.")
+    raise ValueError(f"{field_name} must be a plain integer, Fraction, finite float, or rational string.")
 
 
 to_exact_fraction = _to_exact_fraction

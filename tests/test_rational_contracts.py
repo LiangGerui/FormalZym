@@ -1,8 +1,10 @@
 """Exact representation, conservative relaxation and evidence-scope regressions."""
 from collections import Counter
+from collections.abc import Mapping
 from fractions import Fraction
 import math
 import sys
+from types import MappingProxyType
 from unittest.mock import patch
 
 import pytest
@@ -532,3 +534,517 @@ def test_nested_callback_keeps_the_invalid_predicate_reason(with_hint):
         _status(result, success=False)
         assert result["reason"] == "invalid_predicate_result"
         assert not result["admissible"] and not result["commutes"]
+
+
+
+class _InterfaceWithHole(TypedInterfaceObject):
+    def contains(self, state, *, tol=1e-7):
+        return super().contains(state, tol=tol) and to_exact_fraction(state["x"]) != Fraction(1, 8)
+
+
+class _QuantityWithHole(QuantitySpec):
+    def contains_value(self, val, *, tol=1e-7):
+        return super().contains_value(val, tol=tol) and to_exact_fraction(val) != Fraction(1, 8)
+
+
+def _extended_box(extension):
+    if extension == "interface":
+        return _InterfaceWithHole("x", _box(0, 1).quantities)
+    return TypedInterfaceObject(
+        "x", (_QuantityWithHole("x", "1", 0, 1, quantity_family="length"),),
+    )
+
+
+def _assert_rejected_extension(report, reason):
+    _status(report, success=False)
+    assert report["reason"] == reason and report["proof_scope"] == "no_symbolic_conclusion"
+    assert not any(report[key] for key in (
+        "verified", "admissible", "commutes", "bounded_affine_domain_verified",
+        "bounded_affine_commutativity_verified", "affine_z3_checked",
+        "affine_numeric_bounds_checked", "equality_verified", "path_domains_verified",
+    ))
+
+
+@pytest.mark.parametrize("extension", ["interface", "coordinate"])
+def test_extension_keeps_direct_membership_but_cannot_inherit_a_box_certificate(extension):
+    ordinary = _box(0, 1)
+    restricted = _extended_box(extension)
+    path = _map(ordinary, restricted, 0, 1)
+    missing = {"x": Fraction(1, 8)}
+    accepted = {"x": Fraction(1, 4)}
+    assert not restricted.has_bounded_continuous_box_only()
+    assert not path.has_full_bound_exact_affine_coverage()
+    assert path(accepted) == accepted
+    with pytest.raises(ValueError, match="Image"):
+        path(missing)
+    wiring = identity_morphism(restricted)
+    state = {"x": 0.25}
+    assert wiring(state)["x"] is state["x"]
+    with pytest.raises(ValueError, match="Input state"):
+        wiring(missing)
+
+    unit = identity_morphism(ordinary)
+    with patch.object(z3, "Solver", side_effect=AssertionError("no solver for an extended interface")) as solver:
+        for report in (
+            path.verify_domain_admissibility(),
+            wiring.verify_domain_admissibility(),
+            verify_diagram_commutativity(path, path, tol=0),
+            verify_associativity_and_identity(unit, path, wiring),
+        ):
+            _assert_rejected_extension(report, "unsupported_extended_interface")
+        solver.assert_not_called()
+
+
+@pytest.mark.parametrize("extension", ["interface", "coordinate"])
+def test_containment_join_tensor_copy_and_projection_do_not_erase_extended_membership(extension):
+    ordinary = _box(0, 1)
+    restricted = _extended_box(extension)
+    reason = "unsupported_extended_interface"
+    assert ordinary.check_domain_subset_of(restricted) == (False, reason, False)
+    assert restricted.check_domain_subset_of(ordinary) == (False, reason, False)
+
+    left, right = identity_morphism(ordinary), identity_morphism(restricted)
+    for operation in (
+        lambda: compose_sequential(left, right, verify_admissibility=False),
+        lambda: compose_sequential(right, left, verify_admissibility=False),
+        lambda: left @ right,
+        lambda: right @ left,
+        lambda: tensor_interface_objects(ordinary, restricted),
+        lambda: tensor_interface_objects(restricted, ordinary),
+        lambda: copy_diagonal_morphism(restricted),
+        lambda: project_morphism(ordinary, restricted, keep="left"),
+        lambda: project_morphism(restricted, ordinary, keep="right"),
+    ):
+        with pytest.raises(TypeError, match=reason):
+            operation()
+
+
+def test_composition_cannot_trust_an_explicit_override_of_the_seam_decision():
+    class ClaimsContainment(TypedInterfaceObject):
+        def check_domain_subset_of(self, target, *, tol=0):
+            raise AssertionError("an extension cannot authorize a structural rewrite")
+
+    ordinary = _box(0, 1)
+    extended = ClaimsContainment("x", ordinary.quantities)
+    first = _map(ordinary, extended, 0, 1)
+    assert first({"x": 0}) == {"x": 0}
+    with pytest.raises(TypeError, match="unsupported_extended_interface"):
+        compose_sequential(first, identity_morphism(ordinary), verify_admissibility=False)
+
+
+def test_extended_morphism_execution_cannot_be_replaced_by_its_nominal_affine_program():
+    class SpecialMorphism(CategoricalLawMorphism):
+        def __call__(self, state):
+            if state["x"] == Fraction(1, 8):
+                return {"x": 2}
+            return super().__call__(state)
+
+        def has_full_bound_exact_affine_coverage(self):
+            return True  # This claim is not authority to use the nominal program.
+
+    ordinary = _box(0, 1)
+    plain = identity_morphism(ordinary)
+    special = SpecialMorphism.from_exact_affine("claimed", ordinary, ordinary, {"x": (0, {"x": 1})})
+    assert special({"x": Fraction(1, 8)}) == {"x": 2}
+    reason = "unsupported_extended_morphism"
+    with patch.object(z3, "Solver", side_effect=AssertionError("no solver for an extended execution")) as solver:
+        for report in (
+            special.verify_domain_admissibility(),
+            verify_diagram_commutativity(plain, special, tol=0),
+            verify_associativity_and_identity(plain, special, plain, tol=0),
+        ):
+            _assert_rejected_extension(report, reason)
+        solver.assert_not_called()
+    for operation in (
+        lambda: compose_sequential(plain, special, verify_admissibility=False),
+        lambda: plain @ special,
+    ):
+        with pytest.raises(TypeError, match=reason):
+            operation()
+
+
+def test_an_unknown_affine_hint_interface_cannot_be_used_or_discarded_by_structure():
+    ordinary = _box(0, 1)
+    extended = _extended_box("interface")
+    unit = identity_morphism(ordinary)
+    callback = CategoricalLawMorphism(
+        "pointwise", ordinary, ordinary, dict,
+        _affine_step_obligations=((ordinary, {"x": (0, {"x": 1})}, extended),),
+    )
+    assert callback({"x": Fraction(1, 8)}) == {"x": Fraction(1, 8)}
+    _assert_rejected_extension(callback.verify_domain_admissibility(), "unsupported_extended_interface")
+    with pytest.raises(TypeError, match="unsupported_extended_interface"):
+        callback @ unit
+
+
+def test_plain_declared_predicate_still_uses_its_real_membership_and_only_finite_evidence():
+    ordinary = _box(0, 1)
+    missing = Fraction(1, 8)
+    restricted = _box(0, 1, lambda state: state["x"] != missing)
+    plain, checked = identity_morphism(ordinary), identity_morphism(restricted)
+    assert ordinary.check_domain_subset_of(restricted) == (True, None, False)
+    composition = compose_sequential(plain, checked)
+    report = composition.verify_domain_admissibility()
+    assert report["admissible"] and report["proof_scope"] == "finite_grid_check"
+    assert not report["bounded_affine_domain_verified"]
+    with pytest.raises(ValueError, match="Input state"):
+        composition({"x": missing})
+    product = plain @ checked
+    with pytest.raises(ValueError, match="Input state"):
+        product({"L.x": 0, "R.x": missing})
+    projector = project_morphism(ordinary, restricted, keep="left")
+    assert projector({"L.x": 0, "R.x": Fraction(1, 2)}) == {"x": 0}
+    with pytest.raises(ValueError, match="Input state"):
+        projector({"L.x": 0, "R.x": missing})
+    assert plain.verify_domain_admissibility()["bounded_affine_domain_verified"]
+
+
+def test_a_float_subclass_cannot_bypass_native_boundary_validation_with_infinity():
+    class ExtendedFloat(float):
+        pass
+
+    for lo, hi in ((ExtendedFloat(-math.inf), 1), (0, ExtendedFloat(math.inf))):
+        with pytest.raises(ValueError, match="rational"):
+            _box(lo, hi)
+    assert _box(-math.inf, math.inf).contains({"x": 1})
+
+
+def test_non_native_discrete_values_cannot_inherit_declared_label_membership():
+    class ExtendedLabel(str):
+        pass
+
+    wire = QuantitySpec("label", "1", kind="discrete_topology", allowed_discrete=("a",))
+    assert wire.contains_value("a") and not wire.contains_value(ExtendedLabel("a"))
+
+
+class _DisplayAlias(str):
+    def __str__(self):
+        return "alias"
+
+    def __format__(self, _):
+        raise AssertionError("an unsupported affine key must be rejected before formatting")
+
+
+class _NonNativeWire(str):
+    pass
+
+
+class _ExplicitWireView(Mapping):
+    def __init__(self, chosen, names=None, reread=None):
+        self.chosen = dict(chosen)
+        self.advertised = tuple(self.chosen) if names is None else tuple(names)
+        self.reread = reread
+        self.key_passes = 0
+        self.reads = []
+
+    def __iter__(self):
+        self.key_passes += 1
+        return iter(self.advertised)
+
+    def __len__(self):
+        return len(self.advertised)
+
+    def __getitem__(self, key):
+        self.reads.append(key)
+        if self.reads.count(key) > 1:
+            if self.reread is not None:
+                return self.reread
+            raise AssertionError("explicit value was read a second time")
+        return self.chosen[key]
+
+    def keys(self):
+        raise AssertionError("use the single explicit iteration view")
+
+    def items(self):
+        raise AssertionError("use the single explicit iteration view")
+
+    def __contains__(self, _):
+        raise AssertionError("do not consult the unsnapshotted membership protocol")
+
+
+def _native_affine_interfaces():
+    source = TypedInterfaceObject("two wires", (
+        QuantitySpec("x", "1", 0, 2), QuantitySpec("alias", "1", 0, 2),
+    ))
+    return source, _box(-20, 20, name="y")
+
+
+@pytest.mark.parametrize("as_hint", [False, True], ids=["bound", "hint"])
+@pytest.mark.parametrize("wire_role", ["input", "output"])
+@pytest.mark.parametrize("key_type", [_NonNativeWire, _DisplayAlias], ids=["same-spelling", "alternate-display"])
+def test_affine_keys_require_native_names_before_any_formatting(as_hint, wire_role, key_type):
+    source, target = _native_affine_interfaces()
+    key = key_type("x" if wire_role == "input" else "y")
+    assert key == ("x" if wire_role == "input" else "y")
+    spec = {"y": (0, {key: 1})} if wire_role == "input" else {key: (0, {"x": 1})}
+    with pytest.raises(ValueError):
+        if as_hint:
+            CategoricalLawMorphism("hint", source, target, lambda _: {"y": 0}, affine_bounds=spec)
+        else:
+            CategoricalLawMorphism.from_exact_affine("bound", source, target, spec)
+
+
+def test_native_affine_views_and_tensor_keep_each_coefficient_wire():
+    source, target = _native_affine_interfaces()
+    left_terms = _ExplicitWireView({"x": 3, "alias": 1})
+    left_spec = _ExplicitWireView({"y": (Fraction(1, 3), left_terms)})
+    left = CategoricalLawMorphism.from_exact_affine("left", source, target, left_spec)
+    right = CategoricalLawMorphism.from_exact_affine(
+        "right", source, target, {"y": (Fraction(-1, 4), {"x": -2, "alias": 4})}
+    )
+    assert left_spec.key_passes == left_terms.key_passes == 1
+    assert left_spec.reads == ["y"] and left_terms.reads == ["x", "alias"]
+    point = {"L.x": 2, "L.alias": 0, "R.x": Fraction(1, 4), "R.alias": Fraction(3, 2)}
+    expected = {"L.y": Fraction(19, 3), "R.y": Fraction(21, 4)}
+    product = left @ right
+    assert product(point) == expected
+    assert (left({"x": 2, "alias": 0})["y"], right({"x": Fraction(1, 4), "alias": Fraction(3, 2)})["y"]) == (
+        expected["L.y"], expected["R.y"],
+    )
+    assert product.has_full_bound_exact_affine_coverage()
+    assert product({**point, "L.x": 0, "L.alias": 2}) == {"L.y": Fraction(7, 3), "R.y": expected["R.y"]}
+
+
+def test_public_input_membership_and_callback_use_one_observed_state():
+    value = Fraction(2, 5)
+    obj = _box(0, 1, lambda state: type(state) is dict and state["x"] is value)
+    source = _ExplicitWireView({"x": value}, reread=2)
+    called = []
+
+    def forward(point):
+        called.append(point)
+        return {"x": point["x"]}
+
+    path = CategoricalLawMorphism("observed input", obj, obj, forward)
+    result = path(source)
+    assert result == {"x": value} and result["x"] is value
+    assert source.key_passes == 1 and source.reads == ["x"]
+    assert len(called) == 1 and type(called[0]) is dict and called[0]["x"] is value
+    assert called[0] is not source
+
+
+@pytest.mark.parametrize("entry", ["direct", "grid", "witness", "terminal"])
+def test_public_callback_paths_use_the_same_single_explicit_view(entry):
+    source, target = _box(0, 1), _box(0, 1, name="y")
+    outside = entry == "witness"
+    observed = Fraction(2) if outside else Fraction(1, 3)
+    returned = []
+
+    def forward(_):
+        view = _ExplicitWireView({"y": observed}, reread=0 if outside else 2)
+        returned.append(view)
+        return view
+
+    path = CategoricalLawMorphism(
+        "observed result", source, target, forward, affine_bounds={"y": (2, {})} if outside else None,
+    )
+    if entry == "direct":
+        snapshot = path({"x": Fraction(1, 2)})
+        assert type(snapshot) is dict and snapshot["y"] is observed
+    elif entry == "grid":
+        report = path.verify_domain_admissibility(grid_points_per_dim=3)
+        _status(report)
+        assert report["admissible"] and report["checked_grid_points"] == 3
+        assert report["proof_scope"] == "finite_grid_check" and not report["bounded_affine_domain_verified"]
+    elif entry == "witness":
+        report = path.verify_domain_admissibility(grid_points_per_dim=1)
+        _status(report, success=False)
+        assert report["reason"] == "verified_image_violation"
+        assert report["proof_scope"] == "original_domain_witness" and source.contains(report["counterexample"], tol=0)
+        assert report["failed_image"] == {"y": observed} and report["failed_value"] == observed
+        assert report["failed_output_wire"] == "y" and report["failed_value_exact"] == "2"
+    else:
+        reference = _map(source, target, observed)
+        report = verify_diagram_commutativity(path, reference, tol=0, grid_points_per_dim=3)
+        _status(report)
+        assert report["commutes"] and report["checked_grid_points"] == 3
+        assert report["proof_scope"] == "finite_grid_check" and not report["path_domains_verified"]
+    assert len(returned) == (3 if entry in {"grid", "terminal"} else 1)
+    assert all(view.key_passes == 1 and view.reads == ["y"] for view in returned)
+
+
+def test_grid_requested_tolerance_checks_the_same_observed_output():
+    source, target = _box(0, 1), _box(0, 1, name="y")
+    view = _ExplicitWireView({"y": Fraction(3, 2)}, reread=3)
+    path = CategoricalLawMorphism("loose diagnostic", source, target, lambda _: view)
+    report = path.verify_domain_admissibility(grid_points_per_dim=1, tol=1)
+    _status(report, success=False)
+    assert not report["admissible"] and report["within_requested_tolerance"]
+    assert view.key_passes == 1 and view.reads == ["y"]
+
+
+@pytest.mark.parametrize("shape", ["missing", "duplicate", "nominal-key", "unreadable"])
+@pytest.mark.parametrize("entry", ["direct", "grid", "witness", "terminal"])
+def test_public_callback_paths_fail_closed_on_an_invalid_explicit_view(shape, entry):
+    source, target = _box(0, 1), _box(0, 1, name="y")
+    names = {"missing": (), "duplicate": ("y", "y"), "nominal-key": (_NonNativeWire("y"),),
+             "unreadable": ("y",)}[shape]
+    view = _ExplicitWireView({} if shape == "unreadable" else {"y": 0}, names=names)
+    path = CategoricalLawMorphism(
+        "malformed result", source, target, lambda _: view,
+        affine_bounds={"y": (2, {})} if entry == "witness" else None,
+    )
+    if entry == "direct":
+        with pytest.raises(ValueError):
+            path({"x": Fraction(1, 2)})
+    elif entry == "terminal":
+        report = verify_diagram_commutativity(path, _map(source, target, 0), tol=0, grid_points_per_dim=1)
+        _status(report, success=False)
+        assert report["reason"] == "invalid_terminal_shape" and report["failed_path"] == "left"
+        assert not report["commutes"] and not report["path_domains_verified"]
+    else:
+        report = path.verify_domain_admissibility(grid_points_per_dim=1)
+        _status(report, success=False)
+        assert report["reason"] in {"invalid_sample_image", "invalid_callback_image"}
+        assert not report["admissible"] and "counterexample" not in report
+    assert view.key_passes == 1
+    assert view.reads == (["y"] if shape == "unreadable" else [])
+
+
+def test_mapping_proxy_aliases_are_frozen_before_the_other_factor_updates():
+    source, target = _box(0, 1), _box(0, 1, name="y")
+    data = {}
+    shared = MappingProxyType(data)
+
+    def writer(value):
+        def emit(_):
+            data["y"] = value
+            return shared
+
+        return CategoricalLawMorphism("proxy writer", source, target, emit)
+
+    left, right = writer(Fraction(1, 3)), writer(Fraction(2, 3))
+    kept = left({"x": 0})
+    assert right({"x": 1}) == {"y": Fraction(2, 3)}
+    assert kept == {"y": Fraction(1, 3)}
+    assert (left @ right)({"L.x": 0, "R.x": 1}) == {"L.y": Fraction(1, 3), "R.y": Fraction(2, 3)}
+    report = verify_diagram_commutativity(left, right, tol=0, grid_points_per_dim=1)
+    _status(report, success=False)
+    assert not report["commutes"] and not report["path_domains_verified"]
+    assert report["discrepancy_exact"] == "1/3"
+
+
+@pytest.mark.parametrize("stored,visible", [(2, 1), (1, 2)])
+def test_callback_dict_subclass_uses_its_indexed_view_not_its_backing_storage(stored, visible):
+    class IndexedResult(dict):
+        def __init__(self):
+            super().__init__({"y": stored})
+            self.lookups = []
+
+        def __getitem__(self, key):
+            self.lookups.append(key)
+            if key == "y":
+                return visible
+            raise KeyError(key)
+
+    source, target = _box(0, 1), _box(0, 1, name="y")
+    returned = []
+
+    def forward(_):
+        result = IndexedResult()
+        returned.append(result)
+        return result
+
+    path = CategoricalLawMorphism("indexed view", source, target, forward)
+    accepted = visible == 1
+    if accepted:
+        assert path({"x": 0}) == {"y": visible}
+    else:
+        with pytest.raises(ValueError):
+            path({"x": 0})
+    report = path.verify_domain_admissibility(grid_points_per_dim=1)
+    _status(report, success=accepted)
+    assert report["admissible"] is accepted
+    comparison = verify_diagram_commutativity(path, _map(source, target, 1), tol=0, grid_points_per_dim=1)
+    _status(comparison, success=accepted)
+    assert comparison["commutes"] is accepted and not comparison["path_domains_verified"]
+    assert len(returned) == 3
+    assert all(dict.__getitem__(value, "y") == stored and value.lookups == ["y"] for value in returned)
+
+
+class _LazyDiagnosticView(_ExplicitWireView):
+    def __init__(self, values, phase, effect):
+        super().__init__(values)
+        self.phase = phase
+        self.effect = effect
+
+    def __iter__(self):
+        yield from super().__iter__()
+        if self.phase == "keys":
+            self.effect()
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        if self.phase == "value":
+            self.effect()
+        return value
+
+
+def _lazy_diagnostic_effect(kind):
+    invalid = _box(0, 1, lambda _: "not a bool")
+
+    def observe():
+        if kind == "predicate":
+            invalid.contains({"x": 0}, tol=0)
+        else:
+            raise ValueError("ordinary unreadable mapping")
+
+    return observe
+
+
+@pytest.mark.parametrize("phase", ["keys", "value"])
+@pytest.mark.parametrize("kind", ["predicate", "ordinary"])
+@pytest.mark.parametrize("port", ["input", "output"])
+def test_direct_lazy_mapping_retains_the_right_error_kind(phase, kind, port):
+    unit = _box(0, 1)
+    view = _LazyDiagnosticView({"x": 0}, phase, _lazy_diagnostic_effect(kind))
+    path = CategoricalLawMorphism(
+        "lazy direct view", unit, unit, lambda _: view if port == "output" else {"x": 0},
+    )
+    expected = "Python bool" if kind == "predicate" else ("Input state" if port == "input" else "Image")
+    with pytest.raises(ValueError, match=expected):
+        path(view if port == "input" else {"x": 0})
+    assert view.key_passes == 1 and view.reads == (["x"] if phase == "value" else [])
+
+
+@pytest.mark.parametrize("phase", ["keys", "value"])
+@pytest.mark.parametrize("kind", ["predicate", "ordinary"])
+@pytest.mark.parametrize("entry", ["grid", "hint", "terminal-left", "terminal-right"])
+def test_lazy_mapping_distinguishes_predicate_failure_from_unreadable_image(phase, kind, entry):
+    unit = _box(0, 1)
+    view = _LazyDiagnosticView({"x": 0}, phase, _lazy_diagnostic_effect(kind))
+    path = CategoricalLawMorphism(
+        "lazy sampled view", unit, unit, lambda _: view,
+        affine_bounds={"x": (2, {})} if entry == "hint" else None,
+    )
+    if entry == "grid" or entry == "hint":
+        result = path.verify_domain_admissibility(grid_points_per_dim=1)
+        ordinary_reason = "invalid_sample_image" if entry == "grid" else "invalid_callback_image"
+    else:
+        reference = identity_morphism(unit)
+        left, right = (path, reference) if entry == "terminal-left" else (reference, path)
+        result = verify_diagram_commutativity(left, right, tol=0, grid_points_per_dim=1)
+        ordinary_reason = "invalid_terminal_shape"
+    _status(result, success=False)
+    assert result["reason"] == ("invalid_predicate_result" if kind == "predicate" else ordinary_reason)
+    assert not result["admissible"] and not result["commutes"] and not result["equality_verified"]
+    assert not result["bounded_affine_domain_verified"] and "counterexample" not in result
+    if kind == "predicate":
+        assert "Python bool" in result["error"]
+    elif entry.startswith("terminal-"):
+        assert result["failed_path"] == entry.removeprefix("terminal-")
+    assert view.key_passes == 1 and view.reads == (["x"] if phase == "value" else [])
+
+
+@pytest.mark.parametrize("phase", ["keys", "value"])
+@pytest.mark.parametrize("kind", ["predicate", "ordinary"])
+@pytest.mark.parametrize("layer", ["output", "input"])
+def test_affine_lazy_views_do_not_erase_predicate_contract_failure(phase, kind, layer):
+    unit = _box(0, 1)
+    effect = _lazy_diagnostic_effect(kind)
+    view = _LazyDiagnosticView({"x": (0, {"x": 1})} if layer == "output" else {"x": 1}, phase, effect)
+    spec = view if layer == "output" else {"x": (0, view)}
+    with pytest.raises(ValueError) as captured:
+        CategoricalLawMorphism.from_exact_affine("lazy coefficients", unit, unit, spec)
+    assert ("Python bool" in str(captured.value)) is (kind == "predicate")
+    assert view.key_passes == 1 and view.reads == (["x"] if phase == "value" else [])

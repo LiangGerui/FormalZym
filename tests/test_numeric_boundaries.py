@@ -1,7 +1,12 @@
 """Regressions for abstract scalar values and evidence reporting."""
+from collections import Counter, defaultdict
+from collections.abc import Mapping
 from decimal import Decimal
 from fractions import Fraction
 import math
+import os
+from pathlib import Path
+import subprocess
 import sys
 from sys import float_info
 from unittest.mock import patch
@@ -10,6 +15,8 @@ import pytest
 
 from FormalZym.core.enzymology import parse_finite_float, pick_first_present_field, strict_json_loads
 from FormalZym.verification.conformal_kinetics import Conformal, _sqrt_metric
+from FormalZym.verification.geometric_relaxation import check_ball_box_relaxation, check_ball_halfspace
+from FormalZym.verification.lean_bio_kernel import to_exact_fraction
 from FormalZym.verification.connection_screen_z3 import (
     GAS_CONSTANT_KCAL_MOL_K,
     marko_siggia_wlc_force_kcal_mol_per_a,
@@ -74,6 +81,106 @@ def test_conformal_minimum_scale_is_not_silently_replaced():
     for invalid in (0, -1, True, Decimal("1e-5000")):
         with pytest.raises(ValueError, match="min_sigma"):
             Conformal(alpha=0.5, min_sigma=invalid)
+
+
+@pytest.mark.parametrize(
+    "raw_scale, expected",
+    [
+        (2**53 + 1, float(2**53)),
+        (Decimal("0.1"), 0.1),
+        (Fraction(1, 10), 0.1),
+        ("0.1", 0.1),
+    ],
+)
+def test_conformal_minimum_scale_constructor_and_assignment_share_binary64(raw_scale, expected):
+    rows = [{"basal": 0, "std": 0, "measured": 1}] * 2
+    directly = Conformal(alpha=0.5, min_sigma=raw_scale)
+    expected_fit = directly.fit_calibration(rows)
+    assert expected_fit["min_sigma"] == expected
+    assert expected_fit["order_statistic_rank"] == 2
+    expected_interval = directly.predict_interval(rows[0])
+    assert expected_interval["effective_sigma"] == expected
+
+    before_fit = Conformal(alpha=0.5, min_sigma=1)
+    before_fit.min_sigma = raw_scale
+    assert type(before_fit.min_sigma) is float and before_fit.min_sigma == expected
+    assert before_fit.fit_calibration(rows) == expected_fit
+
+    after_fit = Conformal(alpha=0.5, min_sigma=1)
+    after_fit.fit_calibration(rows)
+    after_fit.min_sigma = raw_scale
+    assert after_fit.q_hat is None and after_fit.num_calibration_points == 0
+    with pytest.raises(ValueError, match="refit"):
+        after_fit.predict_interval(rows[0])
+    with pytest.raises(ValueError, match="refit"):
+        after_fit.evaluate_coverage(rows)
+    assert after_fit.fit_calibration(rows) == expected_fit
+    after_fit.min_sigma = expected
+    after_fit.min_sigma = raw_scale
+    assert after_fit.predict_interval(rows[0]) == expected_interval
+
+
+def test_conformal_minimum_scale_ignores_no_real_change_but_has_no_hidden_tolerance():
+    rows = [{"basal": 0, "std": 0, "measured": 1}] * 2
+    cal = Conformal(alpha=0.5, min_sigma=0.1)
+    fit = cal.fit_calibration(rows)
+    interval = cal.predict_interval(rows[0])
+    for invalid in (0, -0.1, True, None, math.inf, math.nan, Decimal("1e-5000")):
+        with pytest.raises(ValueError, match="min_sigma"):
+            cal.min_sigma = invalid
+        assert cal.min_sigma == fit["min_sigma"] and cal.q_hat == fit["q_hat"]
+        assert cal.predict_interval(rows[0]) == interval
+
+    one_ulp_larger = math.nextafter(cal.min_sigma, math.inf)
+    cal.min_sigma = one_ulp_larger
+    cal.min_sigma = 0.1  # Returning to the same value does not resurrect the prior fit.
+    assert cal.q_hat is None and cal.num_calibration_points == 0
+    with pytest.raises(ValueError, match="refit"):
+        cal.predict_interval(rows[0])
+    assert cal.fit_calibration(rows) == fit
+
+
+def test_equivalent_minimum_scale_during_fit_leaves_publication_valid():
+    rows = [{"measured": 1}] * 2
+    cal = Conformal(alpha=0.5, min_sigma=0.1)
+
+    def scorer(_):
+        cal.min_sigma = Decimal("0.1")
+        return 0.0, cal.min_sigma
+
+    cal.predict_point_and_sigma = scorer
+    assert cal.fit_calibration(rows)["min_sigma"] == 0.1
+    assert cal.predict_interval(rows[0])["effective_sigma"] == 0.1
+
+
+@pytest.mark.parametrize("phase", ["score", "render"])
+def test_transient_minimum_scale_change_cannot_publish_calibration(phase):
+    rows = [{"basal": 0, "std": 0, "measured": 1}] * 2
+    cal = Conformal(alpha=0.5, min_sigma=0.1)
+
+    def change_and_restore():
+        cal.min_sigma = math.nextafter(0.1, math.inf)
+        cal.min_sigma = Decimal("0.1")
+
+    def scorer(_):
+        change_and_restore()
+        return 0.0, 1.0
+
+    def render(name, value):
+        if name == "nominal coverage":
+            _assert_no_published_calibration(cal, rows)
+            change_and_restore()
+        return str(value)
+
+    with pytest.raises(ValueError, match="changed while fitting"):
+        if phase == "score":
+            cal.predict_point_and_sigma = scorer
+            cal.fit_calibration(rows)
+        else:
+            with patch("FormalZym.verification.conformal_kinetics._fraction_text", side_effect=render):
+                cal.fit_calibration(rows)
+    assert cal.min_sigma == 0.1
+    _assert_no_published_calibration(cal, rows)
 
 
 def test_conformal_alpha_has_explicit_decimal_and_exact_semantics():
@@ -334,6 +441,198 @@ def test_custom_callable_attributes_cannot_promote_it_to_the_builtin_coverage_sc
     assert interval["nominal_coverage"] is None and interval["nominal_coverage_scope"] is None
 
 
+def test_conformal_custom_adapter_cannot_claim_bound_method_identity():
+    cal = Conformal(alpha=Fraction(1, 2))
+    rows = [{"basal": 0, "std": 1, "measured": y} for y in (3, 5)]
+    genuine_binding = cal.predict_point_and_sigma
+    assert genuine_binding is not cal.predict_point_and_sigma
+
+    builtin_fit = cal.fit_calibration(rows)
+    builtin_interval = cal.predict_interval(rows[0])
+    assert (builtin_fit["order_statistic_rank"], builtin_fit["q_hat"]) == (2, 5.0)
+    assert builtin_interval["score_rule_scope"] == "builtin"
+    assert builtin_interval["nominal_coverage_fraction"] == "1/2"
+    assert (builtin_interval["predicted"], builtin_interval["effective_sigma"]) == (0.0, 1.0)
+    assert (builtin_interval["lower"], builtin_interval["upper"]) == (-5.0, 5.0)
+
+    class Adapter:
+        def __init__(self, method, center):
+            self.method, self.center, self.calls = method, center, 0
+
+        @property
+        def __class__(self):
+            return type(self.method)
+
+        @property
+        def __self__(self):
+            return self.method.__self__
+
+        @property
+        def __func__(self):
+            return self.method.__func__
+
+        def __call__(self, _record):
+            self.calls += 1
+            return self.center, 2.0
+
+    first = Adapter(genuine_binding, 4.0)
+    replacement = Adapter(genuine_binding, 6.0)
+    cal.predict_point_and_sigma = first
+
+    fit = cal.fit_calibration(rows)
+    interval = cal.predict_interval(rows[0])
+    evaluation = cal.evaluate_coverage(rows)
+    assert first.calls == 5
+    assert (fit["order_statistic_rank"], fit["q_hat"]) == (2, 0.5)
+    assert (interval["predicted"], interval["effective_sigma"]) == (4.0, 2.0)
+    assert (interval["lower"], interval["upper"]) == (3.0, 5.0)
+    assert evaluation["empirical_coverage"] == 1.0
+    assert evaluation["coverage_calibration_error"] is None
+    for report in (fit, interval, evaluation):
+        _assert_numeric_only(report)
+        assert report["score_rule_scope"] == "custom_callable_identity_only"
+        assert report["nominal_coverage"] is None
+        assert report["nominal_coverage_fraction"] is None
+        assert report["nominal_coverage_scope"] is None
+
+    cal.predict_point_and_sigma = replacement
+    with pytest.raises(ValueError, match="refit"):
+        cal.predict_interval(rows[0])
+    with pytest.raises(ValueError, match="refit"):
+        cal.evaluate_coverage(rows)
+    assert first.calls == 5 and replacement.calls == 0
+    replacement_fit = cal.fit_calibration(rows)
+    replacement_interval = cal.predict_interval(rows[0])
+    assert (replacement_fit["order_statistic_rank"], replacement_fit["q_hat"]) == (2, 1.5)
+    assert replacement_interval["score_rule_scope"] == "custom_callable_identity_only"
+    assert (replacement_interval["predicted"], replacement_interval["effective_sigma"]) == (6.0, 2.0)
+    assert (replacement_interval["lower"], replacement_interval["upper"]) == (3.0, 9.0)
+
+
+@pytest.mark.parametrize("kind", ["counter", "defaultdict"])
+@pytest.mark.parametrize("custom", [False, True])
+def test_conformal_requires_explicit_measured_in_fit_and_evaluation(kind, custom):
+    default_calls = []
+    score_calls = []
+
+    def missing_default():
+        default_calls.append(True)
+        return 0
+
+    def make_record(**fields):
+        return Counter(fields) if kind == "counter" else defaultdict(missing_default, fields)
+
+    cal = Conformal(alpha=0.5)
+
+    def scorer(record):
+        score_calls.append(dict(record))
+        record["touched"] = True
+        return 0.0, 1.0
+
+    if custom:
+        cal.predict_point_and_sigma = scorer
+    zero = make_record(basal=0, std=1, measured=0)
+    missing = make_record(basal=0, std=1)
+
+    fit = cal.fit_calibration([zero, zero])
+    evaluation = cal.evaluate_coverage([zero])
+    assert (fit["order_statistic_rank"], fit["q_hat"]) == (2, 0.0)
+    assert evaluation["num_test"] == 1
+    assert evaluation["empirical_coverage"] == 1.0
+    assert evaluation["mae"] == evaluation["rmse"] == 0.0
+    assert score_calls == ([{"basal": 0, "std": 1, "measured": 0}] * 3 if custom else [])
+    score_calls.clear()
+
+    with pytest.raises(KeyError, match="measured"):
+        cal.evaluate_coverage([zero, missing])
+    assert not score_calls
+    assert cal.q_hat == 0.0 and cal.num_calibration_points == 2
+    pred = cal.predict_interval(missing)
+    assert (pred["predicted"], pred["lower"], pred["upper"]) == (0.0, 0.0, 0.0)
+    assert score_calls == ([{"basal": 0, "std": 1}] if custom else [])
+    score_calls.clear()
+
+    with pytest.raises(KeyError, match="measured"):
+        cal.fit_calibration([zero, missing])
+    _assert_no_published_calibration(cal, [zero])
+    assert not score_calls and not default_calls
+    assert tuple(zero.items()) == (("basal", 0), ("std", 1), ("measured", 0))
+    assert tuple(missing.items()) == (("basal", 0), ("std", 1))
+
+
+def test_conformal_observes_indexed_fields_once_and_does_not_use_other_mapping_views():
+    class Record(Mapping):
+        def __init__(self, keys=("basal", "std", "measured"), measured="0"):
+            self.explicit = keys
+            self.measured = measured
+            self.iterations = 0
+            self.reads = []
+
+        def __len__(self):
+            return len(self.explicit)
+
+        def __iter__(self):
+            self.iterations += 1
+            return iter(self.explicit)
+
+        def __getitem__(self, key):
+            self.reads.append(key)
+            if key == "measured":
+                return self.measured if self.reads.count("measured") == 1 else 9
+            return {"basal": 0, "std": 1}[key]
+
+        def keys(self):
+            raise AssertionError("only the explicit iterator declares keys")
+
+        def __contains__(self, key):
+            raise AssertionError("the mapping membership view is not evidence of presence")
+
+    class DerivedKey(str):
+        pass
+
+    seen = []
+
+    def scorer(record):
+        assert type(record) is dict
+        seen.append(tuple(record.items()))
+        if "measured" in record:
+            record["measured"] = 9
+        return 0.0, 1.0
+
+    cal = Conformal(alpha=0.5)
+    cal.predict_point_and_sigma = scorer
+    first, second, test = Record(), Record(), Record()
+    fit = cal.fit_calibration([first, second])
+    result = cal.evaluate_coverage([test])
+    assert (fit["order_statistic_rank"], fit["q_hat"]) == (2, 0.0)
+    assert result["empirical_coverage"] == 1.0 and result["mae"] == 0.0
+    original_fields = (("basal", 0), ("std", 1), ("measured", "0"))
+    assert seen == [original_fields] * 3
+    for row in (first, second, test):
+        assert row.iterations == 1 and row.reads == ["measured", "basal", "std"]
+        assert row.measured == "0"
+
+    prediction = Record(("basal", "std"))
+    assert cal.predict_interval(prediction)["predicted"] == 0.0
+    assert prediction.iterations == 1 and prediction.reads == ["basal", "std"]
+    assert seen[-1] == (("basal", 0), ("std", 1))
+    seen.clear()
+
+    for bad, match, expected_reads in (
+        (Record(measured=None), "measured", ["measured"]),
+        (Record(("basal", "measured", "measured")), "unique native strings", []),
+        (Record(("basal", DerivedKey("measured"))), "unique native strings", []),
+    ):
+        with pytest.raises(ValueError, match=match):
+            cal.evaluate_coverage([bad])
+        assert bad.iterations == 1 and bad.reads == expected_reads
+        assert not seen
+    with pytest.raises(ValueError, match="measured"):
+        cal.fit_calibration([Record(), Record(measured=None)])
+    _assert_no_published_calibration(cal, [Record()])
+    assert not seen
+
+
 def _assert_no_published_calibration(cal, rows):
     assert cal.q_hat is None and cal.num_calibration_points == 0
     with pytest.raises(RuntimeError, match="Call fit_calibration"):
@@ -406,6 +705,53 @@ def test_reentrant_fit_does_not_publish_an_incomplete_calibration():
     assert cal.num_calibration_points == 0
     with pytest.raises(RuntimeError, match="Call fit_calibration"):
         cal.predict_interval({})
+
+
+@pytest.mark.parametrize("trap_float_operation", [False, True], ids=["flag", "trap"])
+def test_fresh_scalar_import_and_parsing_preserve_the_decimal_context(tmp_path, trap_float_operation):
+    project = Path(__file__).resolve().parents[1]
+    portable_parent = Path(os.environ["FORMALZYM_PORTABLE_PARENT"])
+    assert (portable_parent / "FormalZym").resolve() == project
+    probe = r"""
+from decimal import Decimal, FloatOperation, Inexact, Rounded, ROUND_FLOOR, getcontext
+from pathlib import Path
+import sys
+from sys import float_info
+
+ctx = getcontext()
+ctx.prec, ctx.rounding = 3, ROUND_FLOOR
+ctx.traps[FloatOperation] = sys.argv[3] == "on"
+ctx.traps[Inexact] = True
+ctx.clear_flags()
+ctx.flags[Rounded] = True
+
+def context_state():
+    return (ctx.prec, ctx.rounding, ctx.Emin, ctx.Emax, ctx.capitals, ctx.clamp, dict(ctx.traps), dict(ctx.flags))
+
+before = context_state()
+assert "FormalZym.core.enzymology" not in sys.modules
+sys.path.insert(0, sys.argv[1])
+import FormalZym.core.enzymology as numeric
+from FormalZym.verification.conformal_kinetics import Conformal
+
+assert Path(numeric.__file__).resolve() == Path(sys.argv[2]) / "core" / "enzymology.py"
+assert getcontext() is ctx and context_state() == before
+maximum = (2**53 - 1) * 2**971
+assert numeric.parse_finite_float(Decimal(maximum)) == float_info.max
+assert numeric.parse_finite_float(Decimal(maximum + 1)) is None
+assert numeric.parse_finite_float(Decimal("sNaN")) is None
+assert numeric.strict_json_loads(str(maximum) + ".0") == float_info.max
+assert numeric.strict_json_loads(br'{"\uD83D\uDE00": 1.25}') == {"\U0001F600": 1.25}
+assert Conformal(alpha=Decimal("0.5"), min_sigma=Decimal("0.1")).min_sigma == 0.1
+assert getcontext() is ctx and context_state() == before
+"""
+    completed = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-W", "error", "-c", probe,
+         str(portable_parent), str(project), "on" if trap_float_operation else "off"],
+        cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert not completed.stdout and not completed.stderr
 
 
 @pytest.mark.parametrize("bad", ["1e999", "-1e999", "1e-999", "-1e-999", "NaN", "Infinity", "-Infinity"])
@@ -521,3 +867,108 @@ def test_numeric_parser_preserves_valid_tokens_without_unit_conversion(text, exp
 )
 def test_numeric_parser_rejects_malformed_or_unrepresentable_prefixes(bad):
     assert parse_finite_float(bad, allow_unit_suffix=True) is None
+
+
+class _NonPlainInt(int):
+    def _unexpected_operation(self, *_):
+        raise AssertionError("an unsupported integer component must be rejected before arithmetic")
+
+    __int__ = __mul__ = __rmul__ = __floordiv__ = __le__ = _unexpected_operation
+
+
+class _NonPlainFraction(Fraction):
+    @property
+    def numerator(self):
+        raise AssertionError("an unsupported Fraction subclass must be rejected before reading components")
+
+    @property
+    def denominator(self):
+        raise AssertionError("an unsupported Fraction subclass must be rejected before reading components")
+
+
+def _fraction_with_component(slot, component):
+    # Exercise validation of the components even when the outer class is exact.
+    value = Fraction(1, 2)
+    object.__setattr__(value, slot, component)
+    return value
+
+
+def test_exact_ratio_boundaries_reject_nominal_subclasses_before_use():
+    for invalid in (_NonPlainInt(3), _NonPlainFraction(1, 2)):
+        with pytest.raises(ValueError, match="plain"):
+            to_exact_fraction(invalid)
+        assert parse_finite_float(invalid) is None
+        with pytest.raises(ValueError, match="alpha"):
+            Conformal(alpha=invalid)
+        with pytest.raises(ValueError, match="plain"):
+            check_ball_box_relaxation([invalid], 1)
+
+
+@pytest.mark.parametrize(
+    "slot,make_component",
+    [
+        ("_numerator", lambda: _NonPlainInt(1)),
+        ("_denominator", lambda: _NonPlainInt(2)),
+        ("_numerator", lambda: True),
+        ("_denominator", lambda: True),
+        ("_numerator", lambda: 1.0),
+        ("_denominator", lambda: 2.0),
+        ("_denominator", lambda: 0),
+        ("_denominator", lambda: -2),
+    ],
+    ids=["int-subclass-n", "int-subclass-d", "bool-n", "bool-d", "float-n", "float-d", "zero-d", "negative-d"],
+)
+def test_fraction_actual_components_are_validated_before_arithmetic(slot, make_component):
+    invalid = _fraction_with_component(slot, make_component())
+    assert type(invalid) is Fraction
+    with pytest.raises(ValueError, match="plain integer components and a positive denominator"):
+        to_exact_fraction(invalid)
+    assert parse_finite_float(invalid) is None
+    with pytest.raises(ValueError, match="alpha"):
+        Conformal(alpha=invalid)
+    for evaluate, args in (
+        (check_ball_box_relaxation, ([invalid], 1)),
+        (check_ball_box_relaxation, ([0], invalid)),
+        (check_ball_halfspace, ([1], 1, invalid)),
+    ):
+        with pytest.raises(ValueError, match="plain integer components and a positive denominator"):
+            evaluate(*args)
+
+
+def test_ratio_protocol_only_accepts_a_pair_of_plain_integer_components():
+    class RatioScalar:
+        def __init__(self, components):
+            self.components = components
+
+        def __float__(self):
+            return 0.5
+
+        def as_integer_ratio(self):
+            return self.components
+
+    assert parse_finite_float(RatioScalar((1, 2))) == 0.5
+    for bad in (
+        (True, 2), (1, _NonPlainInt(2)), (_NonPlainInt(1), 2), (1, 0), (1, -2),
+        (1,), (1, 2, 3), [1, 2], (1.0, 2), (1, Fraction(2)),
+    ):
+        assert parse_finite_float(RatioScalar(bad)) is None
+
+
+def test_exact_ratio_and_geometry_use_unbounded_integer_components():
+    n = 2**80 + 1
+    valid = Fraction(n, 7)
+    exact = to_exact_fraction(valid)
+    assert exact == valid and exact is not valid
+    assert type(exact) is Fraction
+    assert type(exact.numerator) is int and type(exact.denominator) is int
+    assert to_exact_fraction(n) == n and to_exact_fraction(str(n)) == n
+    assert to_exact_fraction(0.1) == Fraction(1, 10)
+    assert parse_finite_float(Fraction(1, 2)) == 0.5
+
+    for scalar in (n, Fraction(n)):
+        result = check_ball_box_relaxation([scalar, scalar], n)
+        assert result["common_denominator"] == 1
+        assert result["integer_coordinates"] == [n, n]
+        assert result["integer_norm_squared"] == 2 * n**2 > n**2
+        assert result["point_in_ball"] is False and result["point_in_box"] is True
+        assert result["box_only_witness"] is True

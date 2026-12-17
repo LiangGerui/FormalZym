@@ -46,11 +46,13 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python -I -B - <<'PY'
+          python -I -B - "$RUNNER_TEMP/formal-runtime-projection.json" <<'PY'
           import hashlib
+          import json
           import os
           from pathlib import Path, PurePosixPath
           import subprocess
+          import sys
 
           omitted = {
               ".agents/audit/SCIENTIFIC_AUDIT.md",
@@ -79,7 +81,7 @@ jobs:
           if not omitted <= tracked.keys():
               raise SystemExit("Retained governance object set changed")
           projected = tracked.keys() - omitted
-          observed = set()
+          observed = {}
           for directory, subdirs, files in os.walk(root):
               parent = Path(directory)
               if parent == root and ".git" in subdirs:
@@ -98,9 +100,11 @@ jobs:
                   header = f"blob {len(body)}\0".encode("ascii")
                   if hashlib.sha1(header + body, usedforsecurity=False).hexdigest() != expected_blob:
                       raise SystemExit(f"Checkout bytes differ from the event commit: {rel!r}")
-                  observed.add(rel)
-          if observed != projected:
+                  observed[rel] = hashlib.sha256(body).hexdigest()
+          if observed.keys() != projected:
               raise SystemExit("Required checkout paths missing")
+          with Path(sys.argv[1]).open("x", encoding="ascii") as manifest:
+              json.dump(observed, manifest, sort_keys=True)
           print(f"Verified {len(observed)} runtime paths; 3 inert governance files were not checked out")
           PY
       - name: Acquire pinned wheels and install dependencies offline
@@ -220,4 +224,186 @@ jobs:
           if any(case.find(tag) is not None for case in cases for tag in ("skipped", "failure", "error")):
               raise SystemExit("Skipped, failed, or unexecuted test")
           print(f"Checked all {items} collected items without skips")
+          PY
+      - name: Independently verify the built wheel with real Z3
+        run: |
+          set -euo pipefail
+          umask 077
+          tools="$RUNNER_TEMP/formal-venv/bin/python"
+          wheelhouse="$RUNNER_TEMP/formal-wheelhouse"
+          lock="$GITHUB_WORKSPACE/.github/formal-ci-linux-x64-cp311.txt"
+          work="$(mktemp -d "$RUNNER_TEMP/formal-package.XXXXXXXX")"
+          mkdir "$work/dist" "$work/empty" "$work/home" "$work/tmp"
+          export HOME="$work/home" TMPDIR="$work/tmp"
+          cd "$work/empty"
+          "$tools" -I -B - "$GITHUB_WORKSPACE" "$RUNNER_TEMP/formal-runtime-projection.json" "$work" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path, PurePosixPath
+          import stat
+          import sys
+
+          checkout, manifest, work = map(Path, sys.argv[1:])
+          assert checkout.resolve() == checkout and not work.resolve().is_relative_to(checkout)
+          projected = json.loads(manifest.read_text(encoding="ascii"))
+          assert {"README.md", "pyproject.toml"} <= projected.keys()
+          assert not {".agents/audit/SCIENTIFIC_AUDIT.md", ".agents/build/BUILD_AND_DEBUG.md",
+                      "SCIENTIFIC_INTEGRITY.md"} & projected.keys()
+          expected = {}
+          for name, digest in projected.items():
+              rel = PurePosixPath(name)
+              assert rel.parts and rel.as_posix() == name and not rel.is_absolute()
+              assert not {"..", ".git"} & set(rel.parts)
+              src = checkout / name
+              assert src.resolve() == src and src.is_file() and not src.is_symlink()
+              body = src.read_bytes()
+              assert hashlib.sha256(body).hexdigest() == digest, name
+              dst = work / "source" / name
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              with dst.open("xb") as f:
+                  f.write(body)
+              dst.chmod(stat.S_IMODE(src.stat().st_mode))
+              if (rel.suffix == ".py" and rel.parent.as_posix() in {".", "core", "verification"}) or (
+                  rel.suffix == ".lean" and rel.parent.as_posix() == "verification/lean"
+              ):
+                  expected["FormalZym/" + name] = digest
+          assert "FormalZym/__init__.py" in expected
+          assert {n for n in expected if n.endswith(".lean")} == {
+              "FormalZym/verification/lean/" + n + ".lean" for n in
+              ("FormalBio", "ExactSplit", "TypedPaths", "RationalBounds", "GeometricRelaxation")
+          }
+          with (work / "expected-package.json").open("x", encoding="ascii") as f:
+              json.dump(expected, f, sort_keys=True)
+          PY
+          "$tools" -I -B -m pip --isolated --disable-pip-version-check wheel \
+            --no-index --no-deps --no-build-isolation --wheel-dir "$work/dist" "$work/source"
+          "$tools" -I -B - "$work" "$wheelhouse" "$lock" <<'PY'
+          import base64
+          import csv
+          import hashlib
+          import json
+          from pathlib import Path, PurePosixPath
+          import re
+          import stat
+          import sys
+          from zipfile import ZipFile
+
+          work, wheelhouse, lock = map(Path, sys.argv[1:])
+          expected = json.loads((work / "expected-package.json").read_text(encoding="ascii"))
+          wheel, = (work / "dist").iterdir()
+          solver = wheelhouse / "z3_solver-5.5.0.0-py3-none-manylinux_2_27_x86_64.whl"
+          assert all(p.is_file() and not p.is_symlink() and p.suffix == ".whl" for p in (wheel, solver))
+          def digest(path):
+              with path.open("rb") as data:
+                  return hashlib.file_digest(data, "sha256").hexdigest()
+          [solver_pin] = re.findall(r"(?m)^z3-solver==5[.]5[.]0[.]0 --hash=sha256:([0-9a-f]{64})$",
+                                    lock.read_text(encoding="ascii"))
+          assert digest(solver) == solver_pin
+          with ZipFile(wheel) as archive:
+              entries = {}
+              for info in archive.infolist():
+                  name = info.filename
+                  path = PurePosixPath(name)
+                  assert not info.is_dir() and path.parts and path.as_posix() == name
+                  assert not path.is_absolute() and ".." not in path.parts and chr(92) not in name
+                  assert path.suffix != ".pth" and path.name not in {"sitecustomize.py", "usercustomize.py"}
+                  assert name not in entries and not stat.S_ISLNK(info.external_attr >> 16)
+                  entries[name] = info
+              record, = [name for name in entries if name.count("/") == 1 and name.endswith(".dist-info/RECORD")]
+              dist_info = record.split("/")[0] + "/"
+              actual = {}
+              for name, encoded, size in csv.reader(archive.read(record).decode("utf-8").splitlines()):
+                  assert name in entries and name not in actual
+                  member = archive.read(entries[name])
+                  sha = hashlib.sha256(member)
+                  if name == record:
+                      assert encoded == size == ""
+                  else:
+                      assert encoded == "sha256=" + base64.urlsafe_b64encode(sha.digest()).decode("ascii").rstrip("=")
+                      assert size == str(len(member))
+                  actual[name] = sha.hexdigest()
+              assert actual.keys() == entries.keys()
+          assert {n: h for n, h in actual.items() if n.startswith("FormalZym/")} == expected
+          assert all(name.startswith(dist_info) for name in actual.keys() - expected.keys())
+          assert {dist_info + n for n in ("METADATA", "WHEEL", "RECORD")} <= actual.keys()
+          wheel_pin = digest(wheel)
+          packages = {"FormalZym": (wheel.as_uri(), wheel_pin), "z3-solver": (solver.as_uri(), solver_pin)}
+          with (work / "installed-artifacts.json").open("x", encoding="ascii") as f:
+              json.dump(packages, f, sort_keys=True)
+          with (work / "install.txt").open("x", encoding="ascii") as f:
+              for name, (uri, pin) in packages.items():
+                  print(f"{name} @ {uri} --hash=sha256:{pin}", file=f)
+          print("Audited the project wheel's RECORD, runtime assets and SHA-256:", wheel_pin)
+          PY
+          "$tools" -I -B -m venv "$work/installed"
+          clean="$work/installed/bin/python"
+          "$clean" -I -B - "$GITHUB_WORKSPACE" <<'PY'
+          import importlib.util
+          from pathlib import Path
+          import sys
+
+          checkout = Path(sys.argv[1])
+          prefix = Path(sys.prefix).resolve()
+          assert sys.flags.isolated and sys.prefix != sys.base_prefix
+          assert not Path.cwd().is_relative_to(checkout) and not any(Path.cwd().iterdir())
+          assert all(p and not Path(p).resolve().is_relative_to(checkout) for p in sys.path)
+          assert all("site-packages" not in Path(p).parts or Path(p).resolve().is_relative_to(prefix)
+                     for p in sys.path)
+          assert all(importlib.util.find_spec(name) is None for name in ("FormalZym", "z3"))
+          PY
+          "$clean" -I -B -m pip --isolated --disable-pip-version-check install \
+            --no-index --no-deps --only-binary=:all: --require-hashes -r "$work/install.txt"
+          "$clean" -I -B -m pip --isolated --disable-pip-version-check check
+          "$clean" -I -B -W error - "$work" <<'PY'
+          from fractions import Fraction
+          import hashlib
+          import importlib
+          from importlib import metadata, resources
+          import json
+          from pathlib import Path, PurePosixPath
+          import sys
+
+          work = Path(sys.argv[1])
+          prefix = Path(sys.prefix).resolve()
+          assert prefix == work / "installed" and sys.flags.isolated
+          assert Path.cwd() == work / "empty" and not any(Path.cwd().iterdir())
+          expected = json.loads((work / "expected-package.json").read_text(encoding="ascii"))
+          packages = json.loads((work / "installed-artifacts.json").read_text(encoding="ascii"))
+          for name, (uri, pin) in packages.items():
+              dist = metadata.distribution(name)
+              assert Path(dist.locate_file("")).resolve().is_relative_to(prefix)
+              origin = json.loads(dist.read_text("direct_url.json"))
+              assert origin["url"] == uri and origin["archive_info"]["hashes"]["sha256"] == pin
+          base = Path(metadata.distribution("FormalZym").locate_file("")).resolve()
+          for name, digest in expected.items():
+              rel = PurePosixPath(name)
+              file = base / name
+              assert file.resolve() == file and file.is_file()
+              assert hashlib.sha256(file.read_bytes()).hexdigest() == digest
+              if rel.suffix == ".py":
+                  module = ".".join(rel.parts[:-1] if rel.stem == "__init__" else (*rel.parts[:-1], rel.stem))
+                  assert Path(importlib.import_module(module).__file__).resolve() == file
+              else:
+                  asset = resources.files("FormalZym.verification").joinpath("lean", rel.name)
+                  assert hashlib.sha256(asset.read_bytes()).hexdigest() == digest
+
+          import z3
+          from FormalZym.verification.geometric_relaxation import check_ball_halfspace
+
+          assert Path(z3.__file__).resolve().is_relative_to(prefix)
+          assert metadata.version("z3-solver") == "5.5.0.0" and z3.get_version() == (5, 5, 0, 0)
+          x = z3.Real("x")
+          def check(condition):
+              solver = z3.Solver()
+              solver.add(x >= z3.Q(-1, 3), x <= z3.Q(2, 5), condition)
+              return solver.check(), solver
+          assert check(x == z3.Q(1, 7))[0] == z3.sat
+          assert check(x > z3.Q(2, 5))[0] == z3.unsat
+          status, solver = check(x > z3.Q(1, 3))
+          assert status == z3.sat
+          witness = solver.model()[x].as_fraction()
+          assert Fraction(1, 3) < witness <= Fraction(2, 5)
+          assert check_ball_halfspace([1, 1], 5, 10)["verdict"] == "proved"
+          print("Verified clean wheel origins and resources, Z3", z3.get_full_version(),
+                "exact SAT/UNSAT cases and checked witness", witness)
           PY

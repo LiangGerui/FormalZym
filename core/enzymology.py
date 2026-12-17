@@ -17,7 +17,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 
 _MAX_FLOAT_EXACT = Fraction(float_info.max)
-_MAX_FLOAT_DECIMAL = Decimal(float_info.max)
+# Explicit and exact: importing this module must not signal FloatOperation.
+_MAX_FLOAT_DECIMAL = Decimal.from_float(float_info.max)
 _JSON_SURROGATES = re.compile(r"[\uD800-\uDFFF]")
 
 
@@ -124,8 +125,24 @@ def _is_boolean_scalar(val: Any) -> bool:
     return type(val).__name__ == "bool_"
 
 
-def _finite_float_from_fraction(value: Fraction) -> Optional[float]:
-    """Round once to nearest binary64, rejecting overflow and nonzero-to-zero."""
+def _fraction_from_plain_ratio(numerator: Any, denominator: Any) -> Fraction:
+    """Construct a canonical fraction only after validating both actual components."""
+    if type(numerator) is not int or type(denominator) is not int:
+        raise ValueError("Rational components must be plain integers.")
+    if denominator <= 0:
+        raise ValueError("A rational denominator must be positive.")
+    return Fraction(numerator, denominator)
+
+
+def _snapshot_plain_fraction(value: Any) -> Fraction:
+    """Reject nominal subclasses and snapshot a base Fraction's plain components."""
+    if type(value) is not Fraction:
+        raise ValueError("A plain Fraction is required.")
+    return _fraction_from_plain_ratio(value.numerator, value.denominator)
+
+
+def _round_plain_fraction(value: Fraction) -> Optional[float]:
+    """Round a trusted canonical fraction once, rejecting overflow and underflow."""
     if abs(value) > _MAX_FLOAT_EXACT:
         return None
     result = float(value)
@@ -134,16 +151,31 @@ def _finite_float_from_fraction(value: Fraction) -> Optional[float]:
     return result
 
 
-def _finite_scalar_fraction(value: Any) -> Optional[Fraction]:
-    """Use exact decimal/ratio values, or the represented binary value of a float."""
-    if value is None or _is_boolean_scalar(value) or isinstance(value, (bytes, bytearray, memoryview, complex)):
-        return None
-    if getattr(value, "ndim", 0) != 0 or getattr(getattr(value, "dtype", None), "kind", None) == "c":
-        return None
+def _finite_float_from_fraction(value: Fraction) -> Optional[float]:
+    """Round once to nearest binary64 after validating the actual rational input."""
     try:
-        if isinstance(value, str):
+        trusted = _snapshot_plain_fraction(value)
+    except ValueError:
+        return None
+    return _round_plain_fraction(trusted)
+
+
+def _finite_scalar_fraction(value: Any) -> Optional[Fraction]:
+    """Return a canonical exact ratio under the finite measurement contract."""
+    kind = type(value)
+    if kind is not Decimal and kind is not Fraction and kind is not int and issubclass(kind, (Decimal, Fraction, int)):
+        return None
+    if kind is not Fraction:
+        if value is None or _is_boolean_scalar(value) or isinstance(value, (bytes, bytearray, memoryview, complex)):
+            return None
+        if getattr(value, "ndim", 0) != 0 or getattr(getattr(value, "dtype", None), "kind", None) == "c":
+            return None
+    try:
+        if kind is Fraction:
+            exact = _snapshot_plain_fraction(value)
+        elif isinstance(value, str):
             # Validate the entire scalar with Python's float grammar before Decimal.
-            token = value.strip()
+            token = str.strip(value)
             if not token or token.lower() in _NUMERIC_MISSING_OR_NONFINITE_TOKENS:
                 return None
             rounded = float(token)
@@ -157,7 +189,7 @@ def _finite_scalar_fraction(value: Any) -> Optional[Fraction]:
             if dec.copy_abs() > _MAX_FLOAT_DECIMAL:
                 return None
             exact = Fraction(dec)
-        elif isinstance(value, Decimal):
+        elif kind is Decimal:
             if not value.is_finite() or value.copy_abs() > _MAX_FLOAT_DECIMAL:
                 return None
             if value.is_zero():
@@ -166,18 +198,20 @@ def _finite_scalar_fraction(value: Any) -> Optional[Fraction]:
                 return None
             exact = Fraction(value)
         elif isinstance(value, Integral):
-            exact = Fraction(int(value))
-        elif isinstance(value, Fraction):
-            exact = value
+            exact = _fraction_from_plain_ratio(int(value), 1)
         elif isinstance(value, float):
-            return Fraction(float(value)) if math.isfinite(value) else None
+            rounded = float(value)
+            return Fraction(rounded) if math.isfinite(rounded) else None
         else:
             rounded = float(value)
             if not math.isfinite(rounded):
                 return None
             ratio = getattr(value, "as_integer_ratio", None)
             if callable(ratio):
-                exact = Fraction(*ratio())
+                components = ratio()
+                if type(components) is not tuple or len(components) != 2:
+                    return None
+                exact = _fraction_from_plain_ratio(*components)
             elif getattr(value, "ndim", None) == 0 and callable(getattr(value, "item", None)):
                 item = value.item()
                 if type(item) is not type(value):
@@ -190,7 +224,7 @@ def _finite_scalar_fraction(value: Any) -> Optional[Fraction]:
                 return Fraction(rounded)
     except (InvalidOperation, OverflowError, TypeError, ValueError, ZeroDivisionError):
         return None
-    return exact if _finite_float_from_fraction(exact) is not None else None
+    return exact if _round_plain_fraction(exact) is not None else None
 
 
 def _valid_unit_suffix(suffix: str) -> bool:
@@ -226,13 +260,17 @@ def pick_first_present_field(row: Mapping[str, Any], keys: Sequence[str]) -> Tup
 def parse_finite_float(val: Any, *, allow_unit_suffix: bool = False) -> Optional[float]:
     """Parse one finite scalar; reject booleans, overflow and nonzero-to-zero.
 
+    Fractions must be base Fractions with plain integer components and a positive
+    denominator. Integer and Fraction subclasses are not accepted as exact scalars.
+    An explicit ratio protocol must return a pair of plain integers.
+
     With `allow_unit_suffix=True`, an optional comparator and valid thousands grouping
     are accepted (e.g. `'< 1,234.5 mV'`). The numeric token must be complete.
     Units and comparators are not interpreted or converted.
     """
     exact = _finite_scalar_fraction(val)
     if exact is None and allow_unit_suffix and isinstance(val, str):
-        match = _LEADING_UNIT_FLOAT_RE.fullmatch(val.strip())
+        match = _LEADING_UNIT_FLOAT_RE.fullmatch(str.strip(val))
         if match is not None and _valid_unit_suffix(match["suffix"]):
             exact = _finite_scalar_fraction(match["number"].replace(",", ""))
     return _finite_float_from_fraction(exact) if exact is not None else None
