@@ -133,5 +133,45 @@ class DiagramReportScopeTests(unittest.TestCase):
         self.assertEqual(report["max_image_bound"], float(1 + shift))
 
 
+    def test_finite_terminal_scope_uses_the_left_grid_not_the_intersection(self):
+        small = TypedInterfaceObject("small", (QuantitySpec("x", "1", 0, 1),))
+        large = TypedInterfaceObject("large", (QuantitySpec("x", "1", 0, 2),))
+        small_path = CategoricalLawMorphism("small constant", small, small, lambda _: {"x": Fraction(3, 5)})
+        large_path = CategoricalLawMorphism("large constant", large, small, lambda _: {"x": Fraction(3, 5)})
+
+        sampled_small = verify_diagram_commutativity(small_path, large_path, grid_points_per_dim=3, tol=0)
+        self.assertEqual(sampled_small["proof_scope"], "finite_grid_check")
+        self.assertEqual(sampled_small["verdict"], "verified")
+        self.assertEqual(sampled_small["checked_grid_points"], 3)
+        self.assertFalse(sampled_small["path_domains_verified"])
+        self.assertFalse(sampled_small["equality_verified"])
+
+        sampled_large = verify_diagram_commutativity(large_path, small_path, grid_points_per_dim=3, tol=0)
+        self.assertEqual(sampled_large["execution_status"], "execution_failed")
+        self.assertEqual(sampled_large["verdict"], "inconclusive")
+        self.assertEqual(sampled_large["reason"], "domain_mismatch_on_sample")
+        self.assertEqual(sampled_large["sample"], {"x": 2})
+        self.assertEqual(sampled_large["checked_grid_points"], 2)
+        self.assertFalse(sampled_large["commutes"])
+
+    def test_empty_axis_product_has_a_sample_but_no_current_exact_box_uplift(self):
+        unit = TypedInterfaceObject("empty axis product", ())
+        path = CategoricalLawMorphism.from_exact_affine("empty-coordinate identity", unit, unit, {})
+        self.assertEqual(unit.sample_admissible_grid(8), [{}])
+        self.assertEqual(path({}), {})
+        with patch.object(z3, "Solver", side_effect=AssertionError("zero-axis box is outside exact scope")) as solver:
+            admissibility = path.verify_domain_admissibility(grid_points_per_dim=8)
+            terminal = verify_diagram_commutativity(path, path, grid_points_per_dim=8, tol=0)
+        solver.assert_not_called()
+        for report in (admissibility, terminal):
+            self.assertEqual(report["proof_scope"], "finite_grid_check")
+            self.assertEqual(report["verdict"], "verified")
+            self.assertEqual(report["checked_grid_points"], 1)
+        self.assertFalse(admissibility["bounded_affine_domain_verified"])
+        self.assertFalse(terminal["bounded_affine_commutativity_verified"])
+        self.assertFalse(terminal["equality_verified"])
+        self.assertFalse(terminal["path_domains_verified"])
+
+
 if __name__ == "__main__":
     unittest.main()

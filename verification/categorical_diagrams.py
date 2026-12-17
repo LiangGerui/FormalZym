@@ -469,6 +469,20 @@ def _rejected_image_details(
     return details
 
 
+def _requested_tolerance_details(
+    target: TypedInterfaceObject, image: Optional[Dict[str, Any]], eps: Fraction,
+    details: Dict[str, Any], *, comparable: bool,
+) -> Dict[str, Any]:
+    """A display-only comparison of the same coordinates, never of a predicate."""
+    return {
+        "requested_tolerance_scope": "coordinate_bounds_only",
+        "within_requested_tolerance": (
+            comparable and image is not None and eps > 0 and "failed_output_wire" in details
+            and all(wire.contains_value(image[wire.name], tol=eps) for wire in target.quantities)
+        ),
+    }
+
+
 def _has_declared_quantity(coord: QuantitySpec) -> bool:
     """Recognize the native declaration whose membership rules are audited."""
     return (
@@ -582,14 +596,20 @@ class _RationalProgram:
     def terminal(self) -> _Map:
         return self.steps[-1].mapping
 
-    def __call__(self, point: Mapping[str, Any]) -> Dict[str, Any]:
-        for step in self.steps[:-1]:
-            if not step.target.contains(_evaluate(step.mapping, point), tol=0):
-                raise ValueError(f"Exact prefix is outside {step.target.name}.")
+    def _step_image(self, index: int, point: Mapping[str, Any]) -> Dict[str, Any]:
+        step = self.steps[index]
+        if index != len(self.steps) - 1:
+            return _evaluate(step.mapping, point)
         return {
             dst: point[self.routing[dst]] if dst in self.routing else _value(form, point)
-            for dst, form in self.terminal.items()
+            for dst, form in step.mapping.items()
         }
+
+    def __call__(self, point: Mapping[str, Any]) -> Dict[str, Any]:
+        for index, step in enumerate(self.steps[:-1]):
+            if not step.target.contains(self._step_image(index, point), tol=0):
+                raise ValueError(f"Exact prefix is outside {step.target.name}.")
+        return self._step_image(len(self.steps) - 1, point)
 
 
 def _extremum(dom: TypedInterfaceObject, form: _Form, *, maximize: bool,
@@ -662,7 +682,14 @@ def _z3_affine_value(z3: Any, value: Union[Fraction, int]) -> Any:
         # This valid report encoding is not an SMT-LIB rational numeral.
         # Do not round it, bypass the interpreter limit, or fall back.
         raise _AffineSolverInconclusive("symbolic_exact_encoding_limit")
-    return z3.RealVal(text)
+    try:
+        return z3.RealVal(text)
+    except _ExactReportLimit:
+        raise
+    except (ValueError, OverflowError, TypeError, z3.Z3Exception) as exc:
+        # Only exact numeral conversion has this status. Do not classify
+        # solver construction, query failures, or cancellation as encoding.
+        raise _AffineSolverInconclusive("symbolic_exact_encoding_limit", type(exc).__name__) from exc
 
 
 def _z3_box_check(dom: TypedInterfaceObject, steps: Tuple[_Step, ...]) -> bool:
@@ -887,34 +914,60 @@ class CategoricalLawMorphism:
     def __matmul__(self, other: "CategoricalLawMorphism") -> "CategoricalLawMorphism":
         return compose_parallel_tensor(self, other)
 
+    def _program_violation(
+        self, program: _RationalProgram, point: Dict[str, Any], *,
+        grid_points: Optional[int] = None, requested_tol: Fraction = Fraction(0),
+    ) -> Optional[Dict[str, Any]]:
+        """Check actual prefix images in order on an already admitted input."""
+        sampled = grid_points is not None
+        prior_points = grid_points - 1 if grid_points is not None else 0
+        for index, step in enumerate(program.steps):
+            # Each form is already pulled back to this same original point.
+            # The terminal step preserves native scalars for structural wires.
+            image = program._step_image(index, point)
+            fields = {"failed_sample": _point_record(point), "checked_grid_points": prior_points,
+                      "failed_prefix_index": index + 1, "failed_codomain": step.target.name}
+            if _observe_report(lambda: _contains_observed(step.target, image),
+                               "grid_codomain" if sampled else "candidate_codomain", **fields):
+                continue
+            comparable = _has_supported_image_values(step.target, image)
+            details = _rejected_image_details(step.target, image)
+            if not comparable:
+                return _failure("invalid_sample_image" if sampled else "invalid_callback_image",
+                                **fields, **details)
+            if sampled:
+                fields.update(checked_grid_points=grid_points, tested_tolerance_exact="0",
+                              proof_scope="finite_grid_check", proof_target="finite_grid")
+                details.update(_requested_tolerance_details(
+                    step.target, image, requested_tol, details, comparable=True,
+                ))
+            else:
+                fields.update(proof_scope="original_domain_witness")
+            return _refutation("verified_image_violation", counterexample=_point_record(point),
+                               **fields, **details)
+        return None
+
     def _violation_at(self, point: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Only report counterexamples checked in the original, unrelaxed model."""
-        if not _observe_report(lambda: self.dom.contains(point, tol=0), "candidate_domain",
-                               failed_sample=_point_record(point), checked_grid_points=0):
+        fields = {"failed_sample": _point_record(point), "checked_grid_points": 0}
+        if not _observe_report(lambda: self.dom.contains(point, tol=0), "candidate_domain", **fields):
             return None
         program = self._program
-        if program is None:
-            image = _observe_report(lambda: self._observe_image(dict(point)), "candidate_callback",
-                                    callback_reason="callback_evaluation_failed",
-                                    failed_sample=_point_record(point), checked_grid_points=0)
-            evaluations = [(self.cod, image)]
-        else:
-            evaluations = [(step.target, _evaluate(step.mapping, point)) for step in program.steps]
-        for index, (target, image) in enumerate(evaluations, start=1):
-            if image is None:
-                return _failure("invalid_callback_image", failed_sample=_point_record(point),
-                                checked_grid_points=0)
-            if _observe_report(lambda: _contains_observed(target, image), "candidate_codomain",
-                               failed_sample=_point_record(point), checked_grid_points=0):
-                continue
-            details = _rejected_image_details(target, image)
-            if not _has_supported_image_values(target, image):
-                return _failure("invalid_callback_image", failed_sample=_point_record(point),
-                                checked_grid_points=0, **details)
-            return _refutation("verified_image_violation", counterexample=_point_record(point),
-                               proof_scope="original_domain_witness", failed_codomain=target.name,
-                               failed_prefix_index=index, checked_grid_points=0, **details)
-        return None
+        if program is not None:
+            return self._program_violation(program, point)
+
+        image = _observe_report(lambda: self._observe_image(dict(point)), "candidate_callback",
+                                callback_reason="callback_evaluation_failed", **fields)
+        if image is None:
+            return _failure("invalid_callback_image", **fields)
+        if _observe_report(lambda: _contains_observed(self.cod, image), "candidate_codomain", **fields):
+            return None
+        details = _rejected_image_details(self.cod, image)
+        if not _has_supported_image_values(self.cod, image):
+            return _failure("invalid_callback_image", **fields, **details)
+        return _refutation("verified_image_violation", counterexample=_point_record(point),
+                           proof_scope="original_domain_witness", failed_codomain=self.cod.name,
+                           failed_prefix_index=1, checked_grid_points=0, **details)
 
     @_report_observation_failure
     def verify_domain_admissibility(
@@ -925,6 +978,7 @@ class CategoricalLawMorphism:
         A failed relaxed inequality can reject a point only if the original
         preconditions and its actual violation were both demonstrated.
         """
+        _validate_grid_size(grid_points_per_dim)
         issue = _path_contract_issue(self)
         if issue is not None:
             return _failure(issue)
@@ -985,29 +1039,25 @@ class CategoricalLawMorphism:
                                   "grid_domain", checked_grid_points=0)
         if not samples:
             return _inconclusive("no_admissible_sample", checked_grid_points=0)
-        # The callable checks exact containment. A looser comparison may
-        # describe an approximation, never authorize an invalid composition.
-        check_tol = Fraction(0)
         for visited, pt in enumerate(samples, start=1):
+            if program is not None:
+                result = self._program_violation(program, pt, grid_points=visited, requested_tol=eps)
+                if result is not None:
+                    return result
+                continue
+
             fields = {"failed_sample": _point_record(pt), "checked_grid_points": visited - 1}
             image = _observe_report(lambda: self._observe_image(dict(pt)), "grid_callback", **fields)
             if image is None or not _observe_report(
-                lambda: _contains_observed(self.cod, image, tol=check_tol), "grid_codomain", **fields,
+                lambda: _contains_observed(self.cod, image), "grid_codomain", **fields,
             ):
                 details = {} if image is None else _rejected_image_details(self.cod, image)
                 comparable = image is not None and _has_supported_image_values(self.cod, image)
-                # A predicate that already rejected these exact coordinates
-                # cannot become true just by relaxing the coordinate bounds.
-                within_requested_tolerance = (
-                    comparable and image is not None and eps > 0 and "failed_output_wire" in details
-                    and _observe_report(lambda: _contains_observed(self.cod, image, tol=eps),
-                                        "grid_codomain_requested_tolerance", **fields)
-                )
+                details.update(_requested_tolerance_details(self.cod, image, eps, details, comparable=comparable))
                 report = _refutation if comparable else _failure
                 return report("invalid_sample_image", failed_sample=_point_record(pt),
                               proof_scope="finite_grid_check", tested_tolerance_exact="0",
-                              checked_grid_points=visited if comparable else visited - 1,
-                              within_requested_tolerance=within_requested_tolerance, **details)
+                              checked_grid_points=visited if comparable else visited - 1, **details)
         if relaxed_miss:
             return _inconclusive("relaxation_inconclusive", checked_grid_points=len(samples),
                                  proof_scope="no_symbolic_conclusion", sample_checks_passed=True)
@@ -1295,12 +1345,12 @@ def verify_diagram_commutativity(
     The exact check requires a common, non-empty represented input box.
     At positive tolerance this is an error bound, not equality.
     """
+    _validate_grid_size(grid_points_per_dim)
     for path in (path_a, path_b):
         issue = _path_contract_issue(path)
         if issue is not None:
             return _failure(issue)
     eps = _tolerance(tol)
-    _validate_grid_size(grid_points_per_dim)
     for a, b in ((path_a.dom, path_b.dom), (path_a.cod, path_b.cod)):
         compatible, reason = a.is_wire_compatible_with(b)
         if not compatible:

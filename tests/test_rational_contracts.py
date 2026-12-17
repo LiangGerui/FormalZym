@@ -1504,3 +1504,168 @@ def test_diagram_instance_aggregation_distinguishes_refutation_and_execution_fai
     assert report["verdict"] == verdict
     assert not report["instance_checks_passed"] and not report["instance_equalities_verified"]
     assert not report["category_axioms_verified"]
+
+
+
+@pytest.mark.parametrize("target_has_predicate", [False, True])
+def test_wider_sample_diagnostic_never_reopens_strict_refutation(target_has_predicate):
+    source = _box(0, 1)
+    target_observations = []
+
+    def defined_only_inside_target(state):
+        y = state["y"]
+        target_observations.append(y)
+        if not 0 <= y <= 1:
+            raise RuntimeError("predicate not defined outside its declaration")
+        return True
+
+    target = _box(0, 1, defined_only_inside_target if target_has_predicate else None, name="y")
+    outside = Fraction(3, 2)
+    path = CategoricalLawMorphism("overshooting callback", source, target, lambda _: {"y": outside})
+    for tolerance, diagnostic in ((0, False), (Fraction(1, 4), False), (Fraction(1, 2), True)):
+        report = path.verify_domain_admissibility(grid_points_per_dim=1, tol=tolerance)
+        _assert_refuted(report, "invalid_sample_image", "finite_grid_check")
+        assert report["requested_tolerance_scope"] == "coordinate_bounds_only"
+        assert report["within_requested_tolerance"] is diagnostic
+        assert report["tested_tolerance_exact"] == "0"
+        assert report["checked_grid_points"] == 1 and report["failed_sample"] == {"x": Fraction(1, 2)}
+        assert report["failed_image"] == {"y": outside}
+        assert report["failed_output_wire"] == "y" and report["failed_value_exact"] == "3/2"
+    assert target_observations == []
+
+    if target_has_predicate:
+        valid = CategoricalLawMorphism("in-box callback", source, target, lambda _: {"y": Fraction(3, 4)})
+        assert valid.verify_domain_admissibility(grid_points_per_dim=1)["admissible"]
+        assert target_observations == [Fraction(3, 4)]
+
+
+def test_tolerance_diagnostic_does_not_retry_a_predicate_only_rejection():
+    seen = []
+
+    def reject(state):
+        seen.append(state["y"])
+        return False
+
+    source, target = _box(0, 1), _box(0, 1, reject, name="y")
+    image = {"y": Fraction(1, 3)}
+    path = CategoricalLawMorphism("predicate-only rejection", source, target, lambda _: image)
+    for i, tolerance in enumerate((0, 2), start=1):
+        report = path.verify_domain_admissibility(grid_points_per_dim=1, tol=tolerance)
+        _assert_refuted(report, "invalid_sample_image", "finite_grid_check")
+        assert report["requested_tolerance_scope"] == "coordinate_bounds_only"
+        assert report["within_requested_tolerance"] is False
+        assert report["failed_image"] == image
+        assert "failed_output_wire" not in report and report["checked_grid_points"] == 1
+        assert seen == [Fraction(1, 3)] * i
+
+
+def test_accepted_grid_point_preserves_earliest_exact_prefix_refutation():
+    half = Fraction(1, 2)
+    source = _box(0, 1, lambda point: point["x"] == half)
+    middle, terminal = _box(0, 1, name="y"), _box(0, 0, name="z")
+    first, rest = _map(source, middle, 0, 3), _map(middle, terminal, 0)
+    path = compose_sequential(first, rest, verify_admissibility=False)
+    sample = {"x": half}
+    assert not source.contains({"x": 1}, tol=0) and source.sample_admissible_grid(3) == [sample]
+    with pytest.raises(ValueError, match="Exact prefix"):
+        path(sample)
+
+    report = path.verify_domain_admissibility(grid_points_per_dim=3)
+    _assert_refuted(report, "verified_image_violation", "finite_grid_check")
+    assert report["counterexample"] == report["failed_sample"] == sample
+    assert report["checked_grid_points"] == 1 and report["failed_prefix_index"] == 1
+    assert report["failed_codomain"] == middle.name and report["failed_output_wire"] == "y"
+    assert report["failed_image"] == {"y": Fraction(3, 2)}
+    assert report["failed_value"] == Fraction(3, 2) and report["failed_value_exact"] == "3/2"
+    assert not middle.contains(report["failed_image"], tol=0)
+
+    def merely_raises(_):
+        raise ValueError("Exact prefix is outside y.")
+
+    callback = CategoricalLawMorphism("unrepresented callback", source, terminal, merely_raises)
+    observed_failure = callback.verify_domain_admissibility(grid_points_per_dim=3)
+    _assert_inconclusive_diagram(observed_failure)
+    assert observed_failure["reason"] == "evaluation_failed" and "counterexample" not in observed_failure
+
+    # On an ordinary full box the same pair of represented terminal formulas
+    # can be compared without claiming that those prefixes actually execute.
+    unrestricted = _box(0, 1)
+    comparable = compose_sequential(_map(unrestricted, middle, 0, 3), rest, verify_admissibility=False)
+    compare = verify_diagram_commutativity(comparable, _map(unrestricted, terminal, 0), tol=0)
+    _status(compare)
+    assert compare["verdict"] == "verified" and compare["equality_verified"]
+    assert compare["proof_scope"] == "bounded_exact_affine_difference_check"
+    assert compare["checked_grid_points"] == 0 and not compare["path_domains_verified"]
+
+
+def _exact_public_graph_report(path, route):
+    if route == "domain":
+        return path.verify_domain_admissibility()
+    assert route == "terminal"
+    return verify_diagram_commutativity(path, path, tol=0)
+
+
+@pytest.mark.parametrize("route", ["domain", "terminal"])
+@pytest.mark.parametrize("error_type", [ValueError, z3.Z3Exception])
+def test_graph_realval_refusal_is_reported_without_a_solver_fallback(route, error_type):
+    path = identity_morphism(_box(Fraction(1, 3), Fraction(2, 3)))
+    with (
+        patch.object(z3, "RealVal", side_effect=error_type("controlled encoding refusal")) as realval,
+        patch.object(z3, "Solver", side_effect=AssertionError("no solver on rejected encoding")) as solver,
+        patch.object(TypedInterfaceObject, "sample_admissible_grid",
+                     side_effect=AssertionError("no sampling fallback after encoding refusal")) as grid,
+    ):
+        refused = _exact_public_graph_report(path, route)
+    realval.assert_called_once_with("1/3")
+    solver.assert_not_called()
+    grid.assert_not_called()
+    _assert_inconclusive_diagram(refused)
+    assert refused["reason"] == "symbolic_exact_encoding_limit"
+    assert refused["solver_backend"] == "z3_smt_affine_check"
+    assert refused["proof_scope"] == "no_symbolic_conclusion"
+    assert not refused["affine_z3_checked"] and not refused["affine_numeric_bounds_checked"]
+
+    normal = _exact_public_graph_report(path, route)
+    _status(normal)
+    assert normal["verdict"] == "verified" and normal["affine_z3_checked"]
+    assert normal["bounded_affine_domain_verified" if route == "domain" else "equality_verified"]
+
+
+@pytest.mark.parametrize("route", ["domain", "terminal"])
+def test_graph_report_component_cap_is_not_a_solver_encoding_refusal(route):
+    path = identity_morphism(_box(0, 1 << 32768))
+    with patch.object(z3, "Solver", side_effect=AssertionError("not all inputs were encodable")) as solver:
+        result = _exact_public_graph_report(path, route)
+    solver.assert_not_called()
+    _assert_inconclusive_diagram(result)
+    assert result["reason"] == "exact_report_representation_limit"
+
+
+@pytest.mark.parametrize("route", ["domain", "terminal"])
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit, AsyncCancelledError, CancelledError])
+def test_graph_realval_abort_and_cancellation_are_not_encoding_refusals(route, kind):
+    path = identity_morphism(_box(Fraction(1, 3), Fraction(2, 3)))
+    interruption = kind("controlled encoding interruption")
+    with patch.object(z3, "RealVal", side_effect=interruption):
+        with pytest.raises(kind) as observed:
+            _exact_public_graph_report(path, route)
+    assert observed.value is interruption
+
+
+@pytest.mark.parametrize("grid_points", [0, True, 257, "3"])
+@pytest.mark.parametrize("outside", [False, True])
+def test_graph_entrypoints_validate_grid_parameters_before_early_exact_conclusions(grid_points, outside):
+    unit = _box(0, 1)
+    path = _map(unit, unit, 2 if outside else 0)
+    reference = _map(unit, unit, 0)
+    with (
+        patch("FormalZym.verification.categorical_diagrams._extremum",
+              side_effect=AssertionError("no extrema before parameter validation")) as extremum,
+        patch.object(z3, "Solver", side_effect=AssertionError("no solver before parameter validation")) as solver,
+    ):
+        with pytest.raises(ValueError, match="points_per_dim"):
+            path.verify_domain_admissibility(grid_points_per_dim=grid_points)
+        with pytest.raises(ValueError, match="points_per_dim"):
+            verify_diagram_commutativity(path, reference, tol=0, grid_points_per_dim=grid_points)
+    extremum.assert_not_called()
+    solver.assert_not_called()
