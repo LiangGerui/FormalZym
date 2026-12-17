@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import symtable
 import zipfile
 
 import pytest
@@ -401,88 +402,142 @@ def test_marko_siggia_wlc_derivative_identity() -> None:
 
 
 
-def test_source_tree_ast_zero_dead_imports() -> None:
-    """Scan the Python source tree for unused imports in module, function, and class scopes."""
+def _unused_lexical_imports(source: str, filename: str, *, is_init: bool = False) -> list[tuple[str, str, int]]:
+    """Check namespace bindings, not control-flow liveness or dynamic imports.
+
+    Type hints count as source references. For this scan only, make the current
+    tree's standalone future-annotations statement inert without moving lines.
+    Neither the source nor any reference is executed.
+    """
+    tree = ast.parse(source, filename=filename)
+    analysis_lines = source.splitlines(keepends=True)
+    for statement in tree.body:
+        if (
+            isinstance(statement, ast.ImportFrom) and statement.module == "__future__"
+            and len(statement.names) == 1 and statement.names[0].name == "annotations"
+            and statement.end_lineno == statement.lineno
+            and re.fullmatch(r"from\s+__future__\s+import\s+annotations\s*(?:#[^\n]*)?\n?",
+                             analysis_lines[statement.lineno - 1])
+        ):
+            analysis_lines[statement.lineno - 1] = "\n"
+    symbols = symtable.symtable("".join(analysis_lines), filename, "exec")
+    named_scope = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    issues: list[tuple[str, str, int]] = []
+
+    def collect(node: ast.AST) -> tuple[list[ast.AST], list[tuple[str, int]], set[str]]:
+        child_scopes: list[ast.AST] = []
+        imports: list[tuple[str, int]] = []
+        exported: set[str] = set()
+
+        def visit(st: ast.AST, collect_imports: bool) -> None:
+            if isinstance(st, named_scope):
+                child_scopes.append(st)
+                return
+            if isinstance(st, ast.Import) and collect_imports:
+                imports.extend((a.asname or a.name.split(".")[0], st.lineno) for a in st.names)
+            elif isinstance(st, ast.ImportFrom) and collect_imports and st.module != "__future__":
+                imports.extend((a.asname or a.name, st.lineno) for a in st.names if a.name != "*")
+            elif isinstance(st, ast.Assign) and isinstance(node, ast.Module):
+                if (
+                    any(isinstance(t, ast.Name) and t.id == "__all__" for t in st.targets)
+                    and isinstance(st.value, (ast.List, ast.Tuple, ast.Set))
+                ):
+                    exported.update(e.value for e in st.value.elts
+                                    if isinstance(e, ast.Constant) and isinstance(e.value, str))
+            if isinstance(st, ast.If) and (
+                (isinstance(st.test, ast.Name) and st.test.id == "TYPE_CHECKING")
+                or (isinstance(st.test, ast.Attribute) and st.test.attr == "TYPE_CHECKING")
+            ):
+                for statement in st.body:
+                    visit(statement, False)
+                for statement in st.orelse:
+                    visit(statement, collect_imports)
+                return
+            for child in ast.iter_child_nodes(st):
+                visit(child, collect_imports)
+
+        for statement in node.body:
+            visit(statement, True)
+        return child_scopes, imports, exported
+
+    def scan(table: symtable.SymbolTable, node: ast.AST | None) -> tuple[set[str], set[str]]:
+        ast_children, imported, exported = collect(node) if node is not None else ([], [], set())
+        remaining = {(child.name, child.lineno): child for child in ast_children}
+        names = {entry.get_name(): entry for entry in table.get_symbols()}
+        referenced = {name for name, entry in names.items() if entry.is_referenced()}
+        global_reads = {name for name in referenced if names[name].is_global()}
+        free_reads = {name for name in referenced if names[name].is_free() or names[name].is_nonlocal()}
+        from_closures: set[str] = set()
+        for child in table.get_children():
+            child_node = remaining.pop((child.get_name(), child.get_lineno()), None)
+            child_globals, child_frees = scan(child, child_node)
+            global_reads.update(child_globals)
+            for name in child_frees:
+                entry = names.get(name)
+                if table.get_type() == "function" and entry is not None and entry.is_local():
+                    from_closures.add(name)
+                else:
+                    free_reads.add(name)
+        assert not remaining, f"Unable to pair lexical scopes in {filename}: {sorted(remaining)}"
+        # Class scopes are not ordinary closure providers for methods.
+        used = referenced | from_closures | exported
+        if isinstance(node, ast.Module):
+            used.update(global_reads)
+        if not (is_init and isinstance(node, ast.Module)):
+            label = table.get_name() if node is not tree else "<module>"
+            issues.extend((label, name, line) for name, line in imported if name not in used)
+        return global_reads, free_reads
+
+    scan(symbols, tree)
+    return issues
+
+
+def test_source_tree_import_names_have_lexical_references() -> None:
+    """Check lexically referenced source imports across the current Python tree."""
     py_files = [
         pf
         for pf in sorted(REPO_ROOT.rglob("*.py"))
         if ".git" not in pf.parts and "__pycache__" not in pf.parts
     ]
     assert len(py_files) >= 12
-
-    def _scan_scope(scope_node: ast.AST, *, is_init_module: bool) -> list[tuple[str, int]]:
-        if is_init_module and isinstance(scope_node, ast.Module):
-            return []
-        imported: dict[str, int] = {}
-        exported_all: set[str] = set()
-
-        def _collect_stmts(stmts: list[ast.stmt], *, skip_tc: bool = False) -> None:
-            if skip_tc:
-                return
-            for st in stmts:
-                if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    continue
-                if isinstance(st, ast.Import):
-                    for alias in st.names:
-                        imported[alias.asname or alias.name.split(".")[0]] = st.lineno
-                elif isinstance(st, ast.ImportFrom):
-                    if st.module != "__future__":
-                        for alias in st.names:
-                            if alias.name != "*":
-                                imported[alias.asname or alias.name] = st.lineno
-                elif isinstance(st, ast.Assign):
-                    for tgt in st.targets:
-                        if (
-                            isinstance(tgt, ast.Name)
-                            and tgt.id == "__all__"
-                            and isinstance(st.value, (ast.List, ast.Tuple, ast.Set))
-                        ):
-                            for elt in st.value.elts:
-                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                                    exported_all.add(elt.value)
-                elif isinstance(st, ast.If):
-                    is_tc = (
-                        (isinstance(st.test, ast.Name) and st.test.id == "TYPE_CHECKING")
-                        or (isinstance(st.test, ast.Attribute) and st.test.attr == "TYPE_CHECKING")
-                    )
-                    _collect_stmts(st.body, skip_tc=is_tc)
-                    _collect_stmts(st.orelse, skip_tc=False)
-                elif isinstance(st, ast.Try):
-                    _collect_stmts(st.body)
-                    _collect_stmts(st.orelse)
-                    _collect_stmts(st.finalbody)
-                    for handler in st.handlers:
-                        _collect_stmts(handler.body)
-                elif isinstance(st, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
-                    _collect_stmts(st.body)
-                    if hasattr(st, "orelse"):
-                        _collect_stmts(st.orelse)
-
-        _collect_stmts(list(getattr(scope_node, "body", [])))
-        used_names = {
-            n.id
-            for n in ast.walk(scope_node)
-            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Load, ast.Del))
-        }
-        return [
-            (nm, ln)
-            for nm, ln in imported.items()
-            if nm not in used_names and nm not in exported_all
-        ]
-
-    dead_imports: list[str] = []
+    dead = []
     for pf in py_files:
-        tree = ast.parse(pf.read_text(encoding="utf-8"), filename=str(pf))
-        is_init = pf.name == "__init__.py"
-        rel_pf = pf.relative_to(REPO_ROOT).as_posix()
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                unused = _scan_scope(node, is_init_module=is_init)
-                if unused:
-                    scope_nm = getattr(node, "name", "<module>")
-                    dead_imports.append(f"{rel_pf}:{scope_nm} -> {unused}")
+        findings = _unused_lexical_imports(
+            pf.read_text(encoding="utf-8"), str(pf), is_init=pf.name == "__init__.py",
+        )
+        rel = pf.relative_to(REPO_ROOT).as_posix()
+        dead.extend(f"{rel}:{label}:{line} unused {name}" for label, name, line in findings)
+    assert not dead, f"Lexically unreferenced imports: {dead}"
 
-    assert not dead_imports, f"Dead imports detected across repository scopes: {dead_imports}"
+
+def test_lexical_import_scan_distinguishes_shadowing_and_real_closures() -> None:
+    shadowed = (
+        "import math as outer\n"
+        "def child(outer):\n"
+        "    return outer\n"
+        "def parent():\n"
+        "    import math as hidden\n"
+        "    def nested(hidden):\n"
+        "        return hidden\n"
+        "    return nested\n"
+    )
+    assert _unused_lexical_imports(shadowed, "shadowed.py") == [
+        ("parent", "hidden", 5), ("<module>", "outer", 1),
+    ]
+
+    used = (
+        "from __future__ import annotations\n"
+        "from typing import Sequence\n"
+        "import math as shared\n"
+        "def parent(values: Sequence[int]):\n"
+        "    import math as captured\n"
+        "    class Carrier:\n"
+        "        def apply(self):\n"
+        "            return captured.pi + shared.pi\n"
+        "    return Carrier, values\n"
+    )
+    assert _unused_lexical_imports(used, "used.py") == []
+
 
 def test_formalgen_quantity_spec_triple_signature_and_eq1_domain_inclusion() -> None:
     gibbs_obj = TypedInterfaceObject(

@@ -12,6 +12,7 @@ from sys import float_info
 from unittest.mock import patch
 
 import pytest
+import z3
 
 from FormalZym.core.enzymology import parse_finite_float, pick_first_present_field, strict_json_loads
 from FormalZym.verification.conformal_kinetics import Conformal, _sqrt_metric
@@ -364,6 +365,29 @@ def test_conformal_empirical_width_uses_endpoints_without_intermediate_rounding(
     assert float(rounded_early).hex() == "0x1.aaaaaaaaaaaacp-3"
     assert float(exact) != float(rounded_early)
     assert cal.evaluate_coverage(rows)["mean_interval_width"].hex() == "0x1.aaaaaaaaaaaabp-3"
+
+
+def test_conformal_mean_width_requires_only_endpoints_and_the_final_mean_to_fit():
+    largest = float_info.max
+    cal = Conformal(alpha=Fraction(1, 2))
+    fit = cal.fit_calibration([{"basal": 0, "std": 1, "measured": 1}] * 2)
+    assert fit["q_hat"] == 1.0 and fit["order_statistic_rank"] == 2
+
+    rows = [{"basal": 0, "std": scale, "measured": 0} for scale in (largest, 1, 1)]
+    exact_mean = (2 * Fraction(largest) + 4) / 3
+    assert 2 * Fraction(largest) > Fraction(largest) > exact_mean
+    result = cal.evaluate_coverage(rows)
+    _assert_numeric_only(result)
+    assert result["num_test"] == 3 and result["empirical_coverage"] == 1.0
+    assert result["mean_interval_width"] == float(exact_mean)
+    assert result["mae"] == result["rmse"] == 0.0
+
+    with pytest.raises(ValueError, match="^interval width exceeds the finite float range"):
+        cal.predict_interval(rows[0])
+    with pytest.raises(ValueError, match="^mean interval width exceeds the finite float range"):
+        cal.evaluate_coverage(rows[:1])
+    with pytest.raises(ValueError, match="^upper interval endpoint exceeds the finite float range"):
+        cal.evaluate_coverage([{"basal": largest, "std": 1, "measured": largest}])
 
 
 def test_conformal_rmse_rounds_the_exact_square_root_in_public_metrics():
@@ -972,3 +996,102 @@ def test_exact_ratio_and_geometry_use_unbounded_integer_components():
         assert result["integer_norm_squared"] == 2 * n**2 > n**2
         assert result["point_in_ball"] is False and result["point_in_box"] is True
         assert result["box_only_witness"] is True
+
+
+
+def _decode_exact_fraction_evidence(text):
+    if text.startswith(("0x", "-0x")):
+        numerator, denominator = text.split("/")
+        assert denominator.startswith("0x")
+        return Fraction(int(numerator, 16), int(denominator, 16))
+    return Fraction(text)
+
+
+@pytest.mark.parametrize("representation", ["noninteger", "integer"])
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_geometry_preserves_long_exact_products_of_individually_valid_inputs(representation, sign):
+    exponent = 3000 if representation == "noninteger" else 4096
+    magnitude = 10**exponent
+    if representation == "noninteger":
+        radius = to_exact_fraction(f"1e-{exponent}")
+        coefficient = Fraction(sign, magnitude + 1)
+        expected = Fraction(1, magnitude * (magnitude + 1))
+    else:
+        radius = to_exact_fraction(f"1e{exponent}")
+        coefficient = sign * magnitude
+        expected = Fraction(magnitude**2)
+    assert to_exact_fraction(coefficient) == coefficient
+    limit_before = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+
+    # Exercise the exact display separately from the backend's textual input
+    # adapter. A missing backend is simulated only inside this controlled check.
+    with patch.dict(sys.modules, {"z3": None}):
+        result = check_ball_halfspace([coefficient], radius, 0)
+        negative_upper = check_ball_halfspace([0], 1, -expected)
+    for evidence in (result, negative_upper):
+        _assert_numeric_only(evidence)
+        assert evidence["verdict"] == "refuted" and not evidence["bound_verified"]
+        assert evidence["proof_scope"] == "original_ball_witness"
+        assert evidence["solver_backend"] == "exact_rational"
+    assert result["upper_exact"] == "0"
+    assert _decode_exact_fraction_evidence(result["radius_exact"]) == radius
+    witness, = map(_decode_exact_fraction_evidence, result["counterexample"])
+    assert witness == sign * radius and witness**2 <= radius**2 and coefficient * witness == expected
+    assert _decode_exact_fraction_evidence(result["box_maximum_exact"]) == expected
+    assert _decode_exact_fraction_evidence(result["value_at_witness_exact"]) == expected
+    assert negative_upper["counterexample"] == ["0"] and negative_upper["value_at_witness_exact"] == "0"
+    assert _decode_exact_fraction_evidence(negative_upper["upper_exact"]) == -expected
+    if 0 < limit_before < 2 * exponent + 1:
+        assert result["box_maximum_exact"].startswith("0x")
+        assert negative_upper["upper_exact"].startswith("-0x")
+        # When the same long value is itself a solver input, the installed
+        # solver adapter must decline rather than claim the exact-only result.
+        rejected = check_ball_halfspace([0], 1, -expected)
+        assert rejected["upper_exact"] == negative_upper["upper_exact"]
+        assert rejected["execution_status"] == "execution_failed"
+        assert rejected["reason"] == "symbolic_exact_encoding_limit"
+        assert rejected["solver_backend"] == "z3" and rejected["verdict"] == "inconclusive"
+        assert not rejected["bound_verified"] and rejected["counterexample"] is None
+
+    # Default CI permits every *input* decimal, even though not the product.
+    if not limit_before or limit_before >= exponent + 1:
+        checked = check_ball_halfspace([coefficient], radius, 0)
+        assert checked["solver_backend"] == "z3_and_exact_rational"
+        assert checked["box_violation_z3"] == "sat" and checked["verdict"] == "refuted"
+        assert checked["box_maximum_exact"] == result["box_maximum_exact"]
+        assert checked["counterexample"] == result["counterexample"]
+    assert getattr(sys, "get_int_max_str_digits", lambda: 0)() == limit_before
+
+
+@pytest.mark.parametrize("stage", ["box_maximum", "witness"])
+def test_geometry_application_report_limit_is_structured_and_not_a_refutation(stage):
+    n = 1 << 16384
+    if stage == "box_maximum":
+        # Both inputs fit the report bound; their product is 32769 bits.
+        with patch.object(z3, "Solver") as solver:
+            result = check_ball_halfspace([n], n, 0)
+        solver.assert_not_called()
+        assert result["solver_backend"] == "not_run"
+    else:
+        # The coefficient sum is 1, so the box maximum is representable.
+        # The checked axis product (n - 1) / n**2 exceeds the component cap.
+        r = Fraction(1, n)
+        with patch.dict(sys.modules, {"z3": None}):
+            result = check_ball_halfspace([r, Fraction(n - 1, n)], r, 0)
+        assert _decode_exact_fraction_evidence(result["box_maximum_exact"]) == r
+        assert result["solver_backend"] == "exact_rational"
+    assert result["execution_status"] == "execution_failed" and result["verdict"] == "inconclusive"
+    assert result["reason"] == "exact_report_representation_limit"
+    assert not result["bound_verified"] and result["counterexample"] is None
+    assert result["proof_scope"] == "no_symbolic_conclusion"
+    assert "value_at_witness_exact" not in result
+
+
+def test_geometry_z3_rational_encoding_failure_cannot_become_an_exact_only_success():
+    with patch.object(z3, "RealVal", side_effect=ValueError("controlled rational encoding failure")) as encode:
+        result = check_ball_halfspace([3], 2, 6)
+    encode.assert_called_once()
+    assert result["execution_status"] == "execution_failed" and result["verdict"] == "inconclusive"
+    assert result["reason"] == "symbolic_exact_encoding_limit" and result["solver_backend"] == "z3"
+    assert result["box_maximum_exact"] == result["upper_exact"] == "6"
+    assert not result["bound_verified"] and result["counterexample"] is None

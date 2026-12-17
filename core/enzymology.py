@@ -20,6 +20,7 @@ _MAX_FLOAT_EXACT = Fraction(float_info.max)
 # Explicit and exact: importing this module must not signal FloatOperation.
 _MAX_FLOAT_DECIMAL = Decimal.from_float(float_info.max)
 _JSON_SURROGATES = re.compile(r"[\uD800-\uDFFF]")
+_MAX_EXACT_REPORT_COMPONENT_BITS = 32768
 
 
 def _unique_json_object_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -139,6 +140,34 @@ def _snapshot_plain_fraction(value: Any) -> Fraction:
     if type(value) is not Fraction:
         raise ValueError("A plain Fraction is required.")
     return _fraction_from_plain_ratio(value.numerator, value.denominator)
+
+
+class _ExactReportLimit(ValueError):
+    """An exact value exceeds the bounded textual evidence representation."""
+
+
+def _fraction_report_text(value: Union[Fraction, int]) -> str:
+    """Render nonlossy rational evidence without changing interpreter limits.
+
+    Ordinary values keep their decimal representation. If the interpreter
+    rejects decimal rendering, return signed hexadecimal numerator and positive
+    hexadecimal denominator separated by a slash. The width of each component
+    is bounded separately; this is an output boundary, not an input coercion.
+    """
+    if type(value) is int:
+        numerator, denominator = value, 1
+    elif type(value) is Fraction:
+        numerator, denominator = value.numerator, value.denominator
+    else:
+        raise ValueError("Exact report values must be plain integers or fractions.")
+    if type(numerator) is not int or type(denominator) is not int or denominator <= 0:
+        raise ValueError("Invalid exact rational evidence components.")
+    if max(numerator.bit_length(), denominator.bit_length()) > _MAX_EXACT_REPORT_COMPONENT_BITS:
+        raise _ExactReportLimit("Exact evidence exceeds 32768 bits per rational component.")
+    try:
+        return str(value)
+    except ValueError:
+        return f"{hex(numerator)}/{hex(denominator)}"
 
 
 def _round_plain_fraction(value: Fraction) -> Optional[float]:

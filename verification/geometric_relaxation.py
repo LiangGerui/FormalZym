@@ -11,13 +11,15 @@ from fractions import Fraction
 import math
 from typing import Any, Dict, Sequence, Tuple
 
+from FormalZym.core.enzymology import _ExactReportLimit, _fraction_report_text
 from FormalZym.verification.categorical_diagrams import (
     ExactScalar,
     _AffineSolverInconclusive,
     _nonempty_z3_premise,
     _q,
     _status,
-    _z3_counterexample,
+    _z3_affine_value,
+    _z3_has_counterexample,
 )
 
 
@@ -62,6 +64,17 @@ def check_ball_box_relaxation(
     )
 
 
+def _z3_rational(z3: Any, value: Fraction) -> Any:
+    """An installed solver that cannot encode an exact input is not absent."""
+    try:
+        return _z3_affine_value(z3, value)
+    except _ExactReportLimit:
+        raise
+    except (ValueError, OverflowError, TypeError, z3.Z3Exception) as exc:
+        # Do not try to render the same value again in the failure diagnostic.
+        raise _AffineSolverInconclusive("symbolic_exact_encoding_limit", type(exc).__name__) from exc
+
+
 def _box_solver(coefficients: Tuple[Fraction, ...], r: Fraction, upper: Fraction) -> str:
     try:
         import z3
@@ -71,12 +84,17 @@ def _box_solver(coefficients: Tuple[Fraction, ...], r: Fraction, upper: Fraction
         return "unavailable"
     variables = [z3.Real(f"coordinate_{i}") for i in range(len(coefficients))]
     constraints = [relation for x in variables
-                   for relation in (x >= z3.RealVal(-r), x <= z3.RealVal(r))]
+                   for relation in (x >= _z3_rational(z3, -r), x <= _z3_rational(z3, r))]
     solver = _nonempty_z3_premise(z3, constraints)
-    expression = sum((z3.RealVal(c) * x for c, x in zip(coefficients, variables)),
-                     z3.RealVal(0))
-    violation = _z3_counterexample(z3, solver, expression > z3.RealVal(upper))
-    return "unsat" if violation is None else "sat"
+    expression = sum((_z3_rational(z3, c) * x for c, x in zip(coefficients, variables)),
+                     _z3_rational(z3, Fraction(0)))
+    violated = _z3_has_counterexample(z3, solver, expression > _z3_rational(z3, upper))
+    return "sat" if violated else "unsat"
+
+
+def _report_limit(metadata: Dict[str, Any], error: _ExactReportLimit) -> Dict[str, Any]:
+    return _status(False, reason="exact_report_representation_limit", error=str(error),
+                   **{"solver_backend": "not_run", **metadata})
 
 
 def check_ball_halfspace(
@@ -89,19 +107,28 @@ def check_ball_halfspace(
     A SAT relaxation is not an original counterexample. Only the origin or
     a checked coordinate-axis point can be returned as such here. This is
     intentionally incomplete. An undecided case is never a verified bound.
+    Exact report strings keep fitting decimal spellings, or use a reversible
+    signed hexadecimal numerator and positive hexadecimal denominator.
+    An exceeded representation limit is reported without a proof or witness.
     """
     cs = _vector(coefficients)
     r, bound = _radius(radius), _q(upper, "upper")
     max_box = r * sum(map(abs, cs), Fraction(0))
     metadata = dict(
-        dimension=len(cs), radius_exact=str(r), upper_exact=str(bound),
-        box_maximum_exact=str(max_box), origin_in_original=True,
+        dimension=len(cs), origin_in_original=True,
         constraint="sum(c_i*x_i) <= upper", relaxation="closed_coordinate_box",
         counterexample=None, proof_scope="no_symbolic_conclusion",
         bound_verified=False, verdict="inconclusive",
     )
     try:
+        metadata.update(radius_exact=_fraction_report_text(r), upper_exact=_fraction_report_text(bound),
+                        box_maximum_exact=_fraction_report_text(max_box))
+    except _ExactReportLimit as exc:
+        return _report_limit(metadata, exc)
+    try:
         verdict = _box_solver(cs, r, bound)
+    except _ExactReportLimit as exc:
+        return _report_limit({**metadata, "solver_backend": "z3"}, exc)
     except _AffineSolverInconclusive as exc:
         return _status(False, solver_backend="z3", reason=exc.reason, solver_reason=exc.detail,
                        **metadata)
@@ -124,8 +151,13 @@ def check_ball_halfspace(
         point[i] = r if cs[i] >= 0 else -r
     actual = sum((x * c for x, c in zip(point, cs)), Fraction(0))
     if actual > bound and check_ball_box_relaxation(point, r)["point_in_ball"]:
+        try:
+            rendered_point = [_fraction_report_text(x) for x in point]
+            rendered_value = _fraction_report_text(actual)
+        except _ExactReportLimit as exc:
+            return _report_limit(metadata, exc)
         metadata.update(verdict="refuted", proof_scope="original_ball_witness",
-                        counterexample=[str(x) for x in point], value_at_witness_exact=str(actual))
+                        counterexample=rendered_point, value_at_witness_exact=rendered_value)
         return _status(True, **metadata)
     return _status(True, reason="relaxation_inconclusive", **metadata)
 
