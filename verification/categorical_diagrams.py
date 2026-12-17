@@ -654,35 +654,60 @@ def _extremum(dom: TypedInterfaceObject, form: _Form, *, maximize: bool,
 
 
 class _AffineSolverInconclusive(RuntimeError):
-    def __init__(self, reason: str, detail: Optional[str] = None) -> None:
+    def __init__(self, reason: str, detail: Optional[str] = None, *,
+                 stage: Optional[str] = None) -> None:
         super().__init__(reason)
         self.reason = reason
         self.detail = detail
+        self.stage = stage
+
+    def stage_fields(self) -> Dict[str, str]:
+        return {"solver_stage": self.stage} if self.stage is not None else {}
+
+
+def _z3_query_call(z3: Any, stage: str, call: Callable[..., Any], *args: Any) -> Any:
+    try:
+        return call(*args)
+    except z3.Z3Exception as exc:
+        raise _AffineSolverInconclusive(
+            "symbolic_backend_query_failed", type(exc).__name__, stage=stage,
+        ) from exc
 
 
 def _nonempty_z3_premise(z3: Any, constraints: List[Any]) -> Any:
-    solver = z3.Solver()
-    solver.add(*constraints)
-    verdict = solver.check()
+    solver = _z3_query_call(z3, "premise.construct", z3.Solver)
+    _z3_query_call(z3, "premise.add", solver.add, *constraints)
+    verdict = _z3_query_call(z3, "premise.check", solver.check)
     if verdict == z3.unsat:
         raise _AffineSolverInconclusive("z3_premise_unsatisfiable")
     if verdict != z3.sat:
-        raise _AffineSolverInconclusive("z3_premise_unknown", solver.reason_unknown())
+        detail = _z3_query_call(z3, "premise.reason_unknown", solver.reason_unknown)
+        raise _AffineSolverInconclusive("z3_premise_unknown", detail)
     return solver
 
 
 def _z3_has_counterexample(z3: Any, solver: Any, violation: Any) -> bool:
-    solver.push()
+    _z3_query_call(z3, "implication.push", solver.push)
+    decisive = False
     try:
-        solver.add(violation)
-        verdict = solver.check()
+        _z3_query_call(z3, "implication.add", solver.add, violation)
+        verdict = _z3_query_call(z3, "implication.check", solver.check)
         if verdict == z3.sat:
+            decisive = True
             return True
         if verdict == z3.unsat:
+            decisive = True
             return False
-        raise _AffineSolverInconclusive("z3_implication_unknown", solver.reason_unknown())
+        detail = _z3_query_call(z3, "implication.reason_unknown", solver.reason_unknown)
+        raise _AffineSolverInconclusive("z3_implication_unknown", detail)
     finally:
-        solver.pop()
+        try:
+            _z3_query_call(z3, "implication.pop", solver.pop)
+        except _AffineSolverInconclusive:
+            # A failed cleanup invalidates a prospective decision, but an
+            # ordinary cleanup error must not replace a pending exception.
+            if decisive:
+                raise
 
 
 def _z3_affine_value(z3: Any, value: Union[Fraction, int]) -> Any:
@@ -738,7 +763,8 @@ def _check_symbolic(dom: TypedInterfaceObject, steps: Tuple[_Step, ...]) -> Dict
         checked = _z3_box_check(dom, steps)
     except _AffineSolverInconclusive as exc:
         return dict(reason=exc.reason, solver_reason=exc.detail,
-                    proof_scope="no_symbolic_conclusion", solver_backend="z3_smt_affine_check")
+                    proof_scope="no_symbolic_conclusion", solver_backend="z3_smt_affine_check",
+                    **exc.stage_fields())
     return dict(affine_z3_checked=checked, affine_numeric_bounds_checked=True,
                 solver_backend="z3_smt_affine_check" if checked else "exact_rational_affine_check")
 
@@ -1161,6 +1187,7 @@ def compose_sequential(
                 if (trace is not None and check["execution_status"] == "execution_failed"
                         and ("observation_stage" in check or reason in {
                             "exact_report_representation_limit", "symbolic_exact_encoding_limit",
+                            "symbolic_backend_query_failed",
                         })):
                     trace.error, trace.report = error, check
                 raise error
