@@ -410,7 +410,10 @@ class Conformal:
         self._fit = fit  # Publish the usable calibration after report construction.
         return report
 
-    def _interval_at(self, fit: _FittedCalibration, record: Dict[str, Any]) -> Dict[str, Any]:
+    def _interval_bounds(
+        self, fit: _FittedCalibration, record: Dict[str, Any],
+    ) -> Tuple[float, float, float, float]:
+        """Compute finite outward endpoints without rendering per-row metrics."""
         mu, sigma = self._score_at(fit.scorer, fit.builtin, record, fit.min_sigma)
         self._verify_fit(fit)
         if fit.exact_quantile == 0:
@@ -420,6 +423,10 @@ class Conformal:
             mu_q = Fraction(mu)
             lo = _outward_float("lower interval endpoint", mu_q - half_width, upward=False)
             hi = _outward_float("upper interval endpoint", mu_q + half_width, upward=True)
+        return mu, sigma, lo, hi
+
+    def _interval_at(self, fit: _FittedCalibration, record: Dict[str, Any]) -> Dict[str, Any]:
+        mu, sigma, lo, hi = self._interval_bounds(fit, record)
         width = _finite_metric("interval width", Fraction(hi) - Fraction(lo))
         return {
             **fit.report_fields(),
@@ -448,11 +455,10 @@ class Conformal:
         abs_errs: List[Fraction] = []
         widths: List[Fraction] = []
         for snapshot, measured in observed:
-            pred = self._interval_at(fit, snapshot)
-            lo, hi = pred["lower"], pred["upper"]
+            center, _, lo, hi = self._interval_bounds(fit, snapshot)
             if lo <= measured <= hi:
                 covered += 1
-            abs_errs.append(abs(Fraction(measured) - Fraction(pred["predicted"])))
+            abs_errs.append(abs(Fraction(measured) - Fraction(center)))
             widths.append(Fraction(hi) - Fraction(lo))
 
         n = len(abs_errs)

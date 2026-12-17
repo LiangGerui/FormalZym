@@ -13,6 +13,8 @@ outcome, always restricted to their stated proof scope.
 """
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
+from contextvars import ContextVar
 import dataclasses
 from fractions import Fraction
 from functools import wraps
@@ -21,6 +23,7 @@ import re
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple, Union
 
+from FormalZym.core.enzymology import _ExactReportLimit, _fraction_report_text
 from FormalZym.verification.lean_bio_kernel import _to_exact_fraction
 
 
@@ -51,17 +54,20 @@ def _tolerance(value: ExactScalar) -> Fraction:
 
 def _render(value: Fraction) -> Union[int, float, str]:
     """Preserve exact non-integers that lack a lossless numeric spelling."""
+    exact = _fraction_report_text(value)
+    if exact.startswith(("0x", "-0x")):
+        return exact
     if value.denominator == 1:
         return value.numerator
     try:
         near = float(value)
     except OverflowError:
-        return str(value)
+        return exact
     # Exact binary data are useful for existing numeric callers. Every
     # measured magnitude also has a separate exact rational companion.
     if Fraction(near) == value or _q(near) == value:
         return near
-    return str(value)
+    return exact
 
 
 def _explicit_mapping_keys(mapping: Any) -> Optional[Tuple[str, ...]]:
@@ -70,9 +76,11 @@ def _explicit_mapping_keys(mapping: Any) -> Optional[Tuple[str, ...]]:
         return None
     try:
         keys = tuple(key for key in mapping)
-    except _InvalidPredicateResult:
+    except (_InvalidPredicateResult, _ExactReportLimit, CancelledError):
         raise
-    except Exception:
+    except Exception as exc:
+        if _tracked_exception(exc):
+            raise
         return None
     if any(type(key) is not str for key in keys) or len(keys) != len(set(keys)):
         return None
@@ -89,9 +97,11 @@ def _indexed_values(
     for key in keys:
         try:
             value = mapping[key]
-        except _InvalidPredicateResult:
+        except (_InvalidPredicateResult, _ExactReportLimit, CancelledError):
             raise
         except Exception as exc:
+            if _tracked_exception(exc):
+                raise
             raise _UnreadableMapping from exc
         yield key, value
 
@@ -114,10 +124,43 @@ class _InvalidPredicateResult(ValueError):
     """A malformed predicate is not a negative membership decision."""
 
 
+@dataclasses.dataclass
+class _ObservationTrace:
+    error: Optional[Exception] = None
+    kind: Optional[str] = None
+    point: Optional[Dict[str, Any]] = None
+    report: Optional[Dict[str, Any]] = None
+
+
+_observation: ContextVar[Optional[_ObservationTrace]] = ContextVar("diagram_observation", default=None)
+
+
+def _tracked_exception(exc: Exception) -> bool:
+    trace = _observation.get()
+    return trace is not None and trace.error is exc
+
+
+def _call_observed(function: Callable[..., Any], kind: str, state: Dict[str, Any]) -> Any:
+    """Track where an error originates without changing the exception a caller can catch."""
+    trace = _observation.get()
+    if trace is None:
+        return function(state)
+    point = _point_record(state)
+    try:
+        return function(state)
+    except (_InvalidPredicateResult, _ExactReportLimit, CancelledError):
+        raise
+    except Exception as exc:
+        if trace.error is not exc:
+            trace.error, trace.kind, trace.point = exc, kind, point
+            trace.report = None
+        raise
+
+
 def _predicate_holds(
-    predicate: Callable[[Mapping[str, Any]], bool], state: Mapping[str, Any],
+    predicate: Callable[[Mapping[str, Any]], bool], state: Dict[str, Any],
 ) -> bool:
-    result = predicate(state)
+    result = _call_observed(predicate, "predicate", state)
     if type(result) is not bool:
         raise _InvalidPredicateResult("An invariant must return a Python bool.")
     return result
@@ -360,8 +403,7 @@ class TypedInterfaceObject:
 
     def sample_admissible_grid(self, points_per_dim: int = 3) -> List[Dict[str, Any]]:
         """At most 256 admissible sample points. No points is not an emptiness proof."""
-        if isinstance(points_per_dim, bool) or not isinstance(points_per_dim, int) or not 1 <= points_per_dim <= 256:
-            raise ValueError("points_per_dim must be an integer in [1, 256].")
+        _validate_grid_size(points_per_dim)
         grid: List[Dict[str, Any]] = [{}]
         for q in self.quantities:
             axis = q._axis(points_per_dim)
@@ -369,6 +411,11 @@ class TypedInterfaceObject:
             indices = range(size) if size <= 256 else [i * (size - 1) // 255 for i in range(256)]
             grid = [{**grid[i // len(axis)], q.name: axis[i % len(axis)]} for i in indices]
         return [pt for pt in grid if self.contains(pt, tol=0)]
+
+
+def _validate_grid_size(points_per_dim: int) -> None:
+    if isinstance(points_per_dim, bool) or not isinstance(points_per_dim, int) or not 1 <= points_per_dim <= 256:
+        raise ValueError("points_per_dim must be an integer in [1, 256].")
 
 
 def _contains_observed(
@@ -413,9 +460,11 @@ def _rejected_image_details(
             details.update(failed_output_wire=wire.name, failed_value=actual)
             if wire.kind != "discrete_topology":
                 try:
-                    details["failed_value_exact"] = str(_q(actual))
+                    exact_value = _q(actual)
                 except (ValueError, OverflowError):
                     details["failed_value_exact"] = None
+                else:
+                    details["failed_value_exact"] = _fraction_report_text(exact_value)
             break
     return details
 
@@ -593,18 +642,27 @@ def _nonempty_z3_premise(z3: Any, constraints: List[Any]) -> Any:
     return solver
 
 
-def _z3_counterexample(z3: Any, solver: Any, violation: Any) -> Optional[str]:
+def _z3_has_counterexample(z3: Any, solver: Any, violation: Any) -> bool:
     solver.push()
     try:
         solver.add(violation)
         verdict = solver.check()
         if verdict == z3.sat:
-            return str(solver.model())
+            return True
         if verdict == z3.unsat:
-            return None
+            return False
         raise _AffineSolverInconclusive("z3_implication_unknown", solver.reason_unknown())
     finally:
         solver.pop()
+
+
+def _z3_affine_value(z3: Any, value: Union[Fraction, int]) -> Any:
+    text = _fraction_report_text(value)
+    if text.startswith(("0x", "-0x")):
+        # This valid report encoding is not an SMT-LIB rational numeral.
+        # Do not round it, bypass the interpreter limit, or fall back.
+        raise _AffineSolverInconclusive("symbolic_exact_encoding_limit")
+    return z3.RealVal(text)
 
 
 def _z3_box_check(dom: TypedInterfaceObject, steps: Tuple[_Step, ...]) -> bool:
@@ -623,16 +681,18 @@ def _z3_box_check(dom: TypedInterfaceObject, steps: Tuple[_Step, ...]) -> bool:
     constraints = []
     for q in dom.quantities:
         var = variables[q.name]
-        constraints.extend((var >= z3.RealVal(q.lower), var <= z3.RealVal(q.upper)))
+        constraints.extend((var >= _z3_affine_value(z3, q.lower),
+                            var <= _z3_affine_value(z3, q.upper)))
     solver = _nonempty_z3_premise(z3, constraints)
     for step in steps:
         for q in step.target.quantities:
             bias, coeffs = step.mapping[q.name]
-            expr = z3.RealVal(bias)
+            expr = _z3_affine_value(z3, bias)
             for k, c in coeffs.items():
-                expr = expr + z3.RealVal(c) * variables[k]
-            violation = z3.Or(expr < z3.RealVal(q.lower), expr > z3.RealVal(q.upper))
-            if _z3_counterexample(z3, solver, violation) is not None:
+                expr = expr + _z3_affine_value(z3, c) * variables[k]
+            violation = z3.Or(expr < _z3_affine_value(z3, q.lower),
+                              expr > _z3_affine_value(z3, q.upper))
+            if _z3_has_counterexample(z3, solver, violation):
                 raise _AffineSolverInconclusive("symbolic_backend_disagreement")
     return True
 
@@ -674,16 +734,67 @@ def _refutation(reason: str, **detail: Any) -> Dict[str, Any]:
     return _nonaffirmative(reason, completed=True, verdict="refuted", **detail)
 
 
-def _report_invalid_predicate(
+class _ObservedEvaluationError(RuntimeError):
+    def __init__(self, report: Dict[str, Any]) -> None:
+        super().__init__(report["reason"])
+        self.report = report
+
+
+def _error_message(exc: Exception) -> str:
+    try:
+        return str(exc)[:2048]
+    except CancelledError:
+        raise
+    except Exception:
+        return "Exception text unavailable."
+
+
+def _observe_report(
+    observe: Callable[[], Any], stage: str, *,
+    callback_reason: str = "evaluation_failed", **detail: Any,
+) -> Any:
+    """Report failures originating in an actual user observation, not arbitrary internals."""
+    trace = _ObservationTrace()
+    token = _observation.set(trace)
+    try:
+        return observe()
+    except _InvalidPredicateResult as exc:
+        raise _ObservedEvaluationError(_failure(
+            "invalid_predicate_result", observation_stage=stage, error=_error_message(exc), **detail,
+        )) from exc
+    except (_ExactReportLimit, CancelledError):
+        raise
+    except Exception as exc:
+        if trace.error is not exc:
+            raise
+        if trace.report is not None:
+            raise _ObservedEvaluationError({
+                **trace.report, "enclosing_observation_stage": stage,
+            }) from exc
+        reason = "predicate_evaluation_failed" if trace.kind == "predicate" else callback_reason
+        fields = {"observation_stage": stage, "error": _error_message(exc),
+                  "error_type": type(exc).__name__, **detail}
+        if trace.point is not None:
+            fields.setdefault("failed_sample", trace.point)
+        raise _ObservedEvaluationError(_failure(reason, **fields)) from exc
+    finally:
+        _observation.reset(token)
+
+
+def _report_observation_failure(
     check: Callable[..., Dict[str, Any]],
 ) -> Callable[..., Dict[str, Any]]:
-    """Never validate a grid by silently filtering out malformed decisions."""
+    """Report observed failures without swallowing unrelated exceptions or control flow."""
     @wraps(check)
     def guarded(*args: Any, **kwargs: Any) -> Dict[str, Any]:
         try:
             return check(*args, **kwargs)
+        except _ObservedEvaluationError as exc:
+            return exc.report
         except _InvalidPredicateResult as exc:
-            return _failure("invalid_predicate_result", error=str(exc))
+            return _failure("invalid_predicate_result", error=_error_message(exc))
+        except _ExactReportLimit as exc:
+            return _failure("exact_report_representation_limit", error=_error_message(exc))
 
     return guarded
 
@@ -759,7 +870,7 @@ class CategoricalLawMorphism:
                     and all(step.target.has_bounded_continuous_box_only() for step in program.steps))
 
     def _observe_image(self, state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        return self.cod._snapshot_state(self.forward_fn(state))
+        return self.cod._snapshot_state(_call_observed(self.forward_fn, "callback", state))
 
     def __call__(self, state: Mapping[str, Any]) -> Dict[str, Any]:
         point = _observe_input(self.dom, state)
@@ -778,34 +889,34 @@ class CategoricalLawMorphism:
 
     def _violation_at(self, point: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Only report counterexamples checked in the original, unrelaxed model."""
-        if not self.dom.contains(point, tol=0):
+        if not _observe_report(lambda: self.dom.contains(point, tol=0), "candidate_domain",
+                               failed_sample=_point_record(point), checked_grid_points=0):
             return None
         program = self._program
         if program is None:
-            try:
-                image = self._observe_image(dict(point))
-            except _InvalidPredicateResult:
-                raise
-            except (ValueError, ArithmeticError, KeyError, TypeError) as exc:
-                return _failure("callback_evaluation_failed", failed_sample=_point_record(point),
-                                error=str(exc))
+            image = _observe_report(lambda: self._observe_image(dict(point)), "candidate_callback",
+                                    callback_reason="callback_evaluation_failed",
+                                    failed_sample=_point_record(point), checked_grid_points=0)
             evaluations = [(self.cod, image)]
         else:
             evaluations = [(step.target, _evaluate(step.mapping, point)) for step in program.steps]
         for index, (target, image) in enumerate(evaluations, start=1):
             if image is None:
-                return _failure("invalid_callback_image", failed_sample=_point_record(point))
-            if _contains_observed(target, image):
+                return _failure("invalid_callback_image", failed_sample=_point_record(point),
+                                checked_grid_points=0)
+            if _observe_report(lambda: _contains_observed(target, image), "candidate_codomain",
+                               failed_sample=_point_record(point), checked_grid_points=0):
                 continue
             details = _rejected_image_details(target, image)
             if not _has_supported_image_values(target, image):
-                return _failure("invalid_callback_image", failed_sample=_point_record(point), **details)
+                return _failure("invalid_callback_image", failed_sample=_point_record(point),
+                                checked_grid_points=0, **details)
             return _refutation("verified_image_violation", counterexample=_point_record(point),
                                proof_scope="original_domain_witness", failed_codomain=target.name,
-                               failed_prefix_index=index, **details)
+                               failed_prefix_index=index, checked_grid_points=0, **details)
         return None
 
-    @_report_invalid_predicate
+    @_report_observation_failure
     def verify_domain_admissibility(
         self, *, grid_points_per_dim: int = 5, tol: ExactScalar = 1e-7,
     ) -> Dict[str, Any]:
@@ -840,7 +951,7 @@ class CategoricalLawMorphism:
                         result["candidate_bound"] = {
                             "prefix_index": index, "target": step.target.name,
                             "output_wire": wire.name, "direction": "max" if maximize else "min",
-                            "value_exact": str(extreme) if extreme is not None else None,
+                            "value_exact": _fraction_report_text(extreme) if extreme is not None else None,
                             "unbounded": extreme is None,
                         }
                         # Retain legacy magnitude fields only for the same
@@ -854,7 +965,7 @@ class CategoricalLawMorphism:
                         if extreme is not None and same_output:
                             key = "max_image_bound" if maximize else "min_image_bound"
                             result[key] = _render(extreme)
-                            result[key + "_exact"] = str(extreme)
+                            result[key + "_exact"] = _fraction_report_text(extreme)
                         return result
                     if program is not None:
                         relaxed_miss = True
@@ -870,31 +981,32 @@ class CategoricalLawMorphism:
             if "reason" in audit:
                 return _failure(**audit)
 
-        samples = self.dom.sample_admissible_grid(grid_points_per_dim)
+        samples = _observe_report(lambda: self.dom.sample_admissible_grid(grid_points_per_dim),
+                                  "grid_domain", checked_grid_points=0)
         if not samples:
             return _inconclusive("no_admissible_sample", checked_grid_points=0)
         # The callable checks exact containment. A looser comparison may
         # describe an approximation, never authorize an invalid composition.
         check_tol = Fraction(0)
-        for pt in samples:
-            try:
-                image = self._observe_image(dict(pt))
-            except _InvalidPredicateResult:
-                raise
-            except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
-                return _failure("evaluation_failed", failed_sample=_point_record(pt), error=str(exc))
-            if image is None or not _contains_observed(self.cod, image, tol=check_tol):
+        for visited, pt in enumerate(samples, start=1):
+            fields = {"failed_sample": _point_record(pt), "checked_grid_points": visited - 1}
+            image = _observe_report(lambda: self._observe_image(dict(pt)), "grid_callback", **fields)
+            if image is None or not _observe_report(
+                lambda: _contains_observed(self.cod, image, tol=check_tol), "grid_codomain", **fields,
+            ):
                 details = {} if image is None else _rejected_image_details(self.cod, image)
                 comparable = image is not None and _has_supported_image_values(self.cod, image)
                 # A predicate that already rejected these exact coordinates
                 # cannot become true just by relaxing the coordinate bounds.
                 within_requested_tolerance = (
                     comparable and image is not None and eps > 0 and "failed_output_wire" in details
-                    and _contains_observed(self.cod, image, tol=eps)
+                    and _observe_report(lambda: _contains_observed(self.cod, image, tol=eps),
+                                        "grid_codomain_requested_tolerance", **fields)
                 )
                 report = _refutation if comparable else _failure
                 return report("invalid_sample_image", failed_sample=_point_record(pt),
                               proof_scope="finite_grid_check", tested_tolerance_exact="0",
+                              checked_grid_points=visited if comparable else visited - 1,
                               within_requested_tolerance=within_requested_tolerance, **details)
         if relaxed_miss:
             return _inconclusive("relaxation_inconclusive", checked_grid_points=len(samples),
@@ -906,7 +1018,7 @@ class CategoricalLawMorphism:
             proof_target="represented_rational_affine_model" if exact else "finite_grid",
             omitted_nonlinear_constraints=not exact, checked_grid_points=len(samples),
             exact_prefixes_checked=len(steps) if exact else 0,
-            tested_tolerance=0, tested_tolerance_exact="0", requested_tolerance_exact=str(eps),
+            tested_tolerance=0, tested_tolerance_exact="0", requested_tolerance_exact=_fraction_report_text(eps),
             atomic_laws=list(self.atomic_laws), **audit,
         )
 
@@ -980,7 +1092,19 @@ def compose_sequential(
         for path in (f, g):
             check = path.verify_domain_admissibility()
             if not check["admissible"]:
-                raise ValueError(f"Cannot establish admissibility of {path.name}: {check}")
+                reason = check.get("reason", "no_admissibility_conclusion")
+                trace = _observation.get()
+                try:
+                    description = reason if trace is not None else str(check)
+                except ValueError:
+                    description = reason
+                error = ValueError(f"Cannot establish admissibility of {path.name}: {description}")
+                if (trace is not None and check["execution_status"] == "execution_failed"
+                        and ("observation_stage" in check or reason in {
+                            "exact_report_representation_limit", "symbolic_exact_encoding_limit",
+                        })):
+                    trace.error, trace.report = error, check
+                raise error
 
     name = f"({g.name} o {f.name})"
     provenance = f"{f.provenance} -> {g.provenance}"
@@ -1161,7 +1285,7 @@ def _difference_map(a: CategoricalLawMorphism, b: CategoricalLawMorphism) -> _Ma
     return result
 
 
-@_report_invalid_predicate
+@_report_observation_failure
 def verify_diagram_commutativity(
     path_a: CategoricalLawMorphism, path_b: CategoricalLawMorphism, *,
     tol: ExactScalar = 1e-5, grid_points_per_dim: int = 5,
@@ -1176,6 +1300,7 @@ def verify_diagram_commutativity(
         if issue is not None:
             return _failure(issue)
     eps = _tolerance(tol)
+    _validate_grid_size(grid_points_per_dim)
     for a, b in ((path_a.dom, path_b.dom), (path_a.cod, path_b.cod)):
         compatible, reason = a.is_wire_compatible_with(b)
         if not compatible:
@@ -1184,12 +1309,8 @@ def verify_diagram_commutativity(
              and CategoricalLawMorphism.has_full_bound_exact_affine_coverage(path_b)
              and all(q1.lower == q2.lower and q1.upper == q2.upper
                      for q1, q2 in zip(path_a.dom.quantities, path_b.dom.quantities)))
-    audit: Dict[str, Any] = {
-        "solver_backend": "finite_grid_commutativity_audit",
-        "affine_numeric_bounds_checked": False, "affine_z3_checked": False,
-    }
-    worst = Fraction(0)
     if exact:
+        worst = Fraction(0)
         delta = _difference_map(path_a, path_b)
         targets = TypedInterfaceObject("output differences", tuple(
             QuantitySpec(q.name, q.unit, -eps, eps) for q in path_a.cod.quantities
@@ -1207,67 +1328,98 @@ def verify_diagram_commutativity(
                     # Map-level witness only: no assertion about intermediate domains.
                     return _refutation("exact_rational_difference_exceeds_tolerance",
                                        counterexample=_point_record(point), failed_output_wire=name,
-                                       discrepancy_exact=str(abs(value)), tested_tolerance_exact=str(eps),
+                                       discrepancy_exact=_fraction_report_text(abs(value)),
+                                       tested_tolerance_exact=_fraction_report_text(eps),
                                        proof_scope="represented_terminal_difference",
-                                       path_domains_verified=False)
+                                       path_domains_verified=False, checked_grid_points=0)
         audit = _check_symbolic(path_a.dom, (_Step(targets, delta),))
         if "reason" in audit:
-            return _failure(**audit)
+            return _failure(checked_grid_points=0, **audit)
+        # This is a result about represented terminal forms, not execution
+        # through their prefixes. A grid run would check a different claim.
+        return _status(
+            True, verdict="verified", commutes=True, path_domains_verified=False,
+            bounded_affine_commutativity_verified=True,
+            proof_scope="bounded_exact_affine_difference_check",
+            proof_target="represented_rational_affine_model",
+            equality_verified=worst == 0,
+            tested_tolerance=_render(eps), tested_tolerance_exact=_fraction_report_text(eps),
+            omitted_nonlinear_constraints=False,
+            max_discrepancy=_render(worst), max_discrepancy_exact=_fraction_report_text(worst),
+            checked_grid_points=0, **audit,
+        )
 
-    samples = path_a.dom.sample_admissible_grid(grid_points_per_dim)
+    samples = _observe_report(lambda: path_a.dom.sample_admissible_grid(grid_points_per_dim),
+                              "terminal_left_domain_grid", failed_path="left", checked_grid_points=0)
     if not samples:
         return _inconclusive("no_admissible_sample", checked_grid_points=0)
     sampled_max = Fraction(0)
-    for point in samples:
+    for visited, point in enumerate(samples, start=1):
         aligned = _rename_state_by_position(point, path_a.dom, path_b.dom)
-        if not path_b.dom.contains(aligned, tol=0):
-            return _failure("domain_mismatch_on_sample", sample=_point_record(point))
-        try:
-            out_a = path_a._observe_image(dict(point))
-            if out_a is None:
-                return _failure("invalid_terminal_shape", failed_path="left",
-                                failed_sample=_point_record(point))
-            out_b = path_b._observe_image(dict(aligned))
-            if out_b is None:
-                return _failure("invalid_terminal_shape", failed_path="right",
-                                failed_sample=_point_record(point))
-            # Validate the entire observed terminal pair before a discrepancy
-            # can count. No terminal or intermediate membership test is implied.
-            differences: List[Tuple[bool, Optional[Fraction]]] = []
-            for qa, qb in zip(path_a.cod.quantities, path_b.cod.quantities):
-                x, y = out_a[qa.name], out_b[qb.name]
-                if qa.kind == "discrete_topology":
-                    if type(x) is not str or type(y) is not str:
-                        return _failure("discrete_mismatch", sample=_point_record(point))
-                    differences.append((x != y, None))
-                else:
-                    differences.append((False, abs(_q(x) - _q(y))))
-            for labels_differ, difference in differences:
-                if labels_differ:
-                    return _refutation("discrete_mismatch", sample=_point_record(point))
-                if difference is None:
-                    continue
-                if difference > eps:
-                    return _refutation("numeric_discrepancy_exceeds_tolerance",
-                                       discrepancy_exact=str(difference), sample=_point_record(point))
-                sampled_max = max(sampled_max, difference)
-        except _InvalidPredicateResult:
-            raise
-        except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
-            return _failure("evaluation_failed", failed_sample=_point_record(point), error=str(exc))
+        fields = {"failed_sample": _point_record(point), "checked_grid_points": visited - 1}
+        if not _observe_report(lambda: path_b.dom.contains(aligned, tol=0),
+                               "terminal_right_domain", failed_path="right", **fields):
+            return _failure("domain_mismatch_on_sample", sample=_point_record(point),
+                            checked_grid_points=visited - 1)
+        out_a = _observe_report(lambda: path_a._observe_image(dict(point)),
+                                "terminal_callback", failed_path="left", **fields)
+        if out_a is None:
+            return _failure("invalid_terminal_shape", failed_path="left", **fields)
+        out_b = _observe_report(lambda: path_b._observe_image(dict(aligned)),
+                                "terminal_callback", failed_path="right", **fields)
+        if out_b is None:
+            return _failure("invalid_terminal_shape", failed_path="right", **fields)
+        # Validate the entire observed pair before reporting a discrepancy.
+        # No terminal or intermediate membership claim follows from this.
+        differences: List[Optional[Tuple[Fraction, Fraction, Fraction]]] = []
+        wires = tuple(zip(path_a.cod.quantities, path_b.cod.quantities))
+        for qa, qb in wires:
+            x, y = out_a[qa.name], out_b[qb.name]
+            if qa.kind == "discrete_topology":
+                if type(x) is not str or type(y) is not str:
+                    return _failure("discrete_mismatch", sample=_point_record(point),
+                                    checked_grid_points=visited - 1)
+                differences.append(None)
+            else:
+                try:
+                    qx, qy = _q(x), _q(y)
+                except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
+                    return _failure("evaluation_failed", error=_error_message(exc), **fields)
+                differences.append((qx, qy, abs(qx - qy)))
+        for (qa, qb), numeric in zip(wires, differences):
+            x, y = out_a[qa.name], out_b[qb.name]
+            if numeric is None and x == y:
+                continue
+            if numeric is not None and numeric[2] <= eps:
+                sampled_max = max(sampled_max, numeric[2])
+                continue
+            evidence = {
+                "sample": _point_record(point), "proof_scope": "finite_grid_check",
+                "proof_target": "finite_grid",
+                "failed_output_wire": qa.name, "right_output_wire": qb.name,
+                "left_image": out_a, "right_image": out_b,
+                "left_observed_value": x, "right_observed_value": y,
+                "tested_tolerance_exact": _fraction_report_text(eps), "checked_grid_points": visited,
+            }
+            if numeric is None:
+                return _refutation("discrete_mismatch", **evidence)
+            qx, qy, difference = numeric
+            return _refutation("numeric_discrepancy_exceeds_tolerance", **evidence,
+                               left_observed_value_exact=_fraction_report_text(qx),
+                               right_observed_value_exact=_fraction_report_text(qy),
+                               discrepancy_exact=_fraction_report_text(difference))
 
-    maximum = worst if exact else sampled_max
+    maximum_exact = _fraction_report_text(sampled_max)
     return _status(
         True, verdict="verified", commutes=True, path_domains_verified=False,
-        bounded_affine_commutativity_verified=exact,
-        proof_scope="bounded_exact_affine_difference_check" if exact else "finite_grid_check",
-        proof_target="represented_rational_affine_model" if exact else "finite_grid",
-        equality_verified=exact and worst == 0,
-        tested_tolerance=_render(eps), tested_tolerance_exact=str(eps),
-        omitted_nonlinear_constraints=not exact,
-        max_discrepancy=_render(maximum), max_discrepancy_exact=str(maximum),
-        sampled_max_discrepancy_exact=str(sampled_max), checked_grid_points=len(samples),
-        **audit,
+        bounded_affine_commutativity_verified=False, proof_scope="finite_grid_check",
+        proof_target="finite_grid", equality_verified=False,
+        tested_tolerance=_render(eps), tested_tolerance_exact=_fraction_report_text(eps),
+        omitted_nonlinear_constraints=True,
+        max_discrepancy=_render(sampled_max), max_discrepancy_exact=maximum_exact,
+        sampled_max_discrepancy_exact=maximum_exact, checked_grid_points=len(samples),
+        solver_backend="finite_grid_commutativity_audit",
+        affine_numeric_bounds_checked=False, affine_z3_checked=False,
     )
 
 
@@ -1290,13 +1442,19 @@ def verify_associativity_and_identity(
     formation_error: Optional[str] = None
     for label, form in comparisons:
         try:
-            left, right = form()
-            cases[label] = verify_diagram_commutativity(left, right, tol=tol)
+            left, right = _observe_report(form, "comparison_formation")
+            _tolerance(tol)
+        except _ObservedEvaluationError as exc:
+            cases[label] = exc.report
+        except _ExactReportLimit as exc:
+            cases[label] = _failure("exact_report_representation_limit", error=_error_message(exc))
         except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
-            error = str(exc)
+            error = _error_message(exc)
             cases[label] = _failure("cannot_form_comparison", error=error)
             if formation_error is None:
                 formation_error = error
+        else:
+            cases[label] = verify_diagram_commutativity(left, right, tol=tol)
     if formation_error is not None:
         return _failure("cannot_form_comparison", error=formation_error, category_axioms_verified=False,
                         instance_checks_passed=False, instance_equalities_verified=False, **cases)

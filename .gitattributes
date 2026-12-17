@@ -1,4 +1,4 @@
-# Preserve exact Git blob bytes for the SHA-256-pinned historical audit documents.
+# Legacy byte-preservation rules; these report paths are absent from current main.
 /docs/manifests/historical_artifacts_audit.json -text
 /docs/manifests/SHA256SUMS.txt -text
 /docs/manifests/dataset_stats.json -text
@@ -6,4 +6,5 @@
 /docs/manifests/pilot_SHA256SUMS.txt -text
 /docs/manifests/pilot_dataset_stats.json -text
 /docs/manifests/pilot_curriculum_manifest.json -text
+# The current Lean sources are SHA-256-pinned byte for byte.
 /verification/lean/*.lean -text
